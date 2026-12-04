@@ -283,4 +283,29 @@ class Test_Partial_Payment_Cart_Total extends WP_UnitTestCase {
 			'A non-wallet taxable fee contributes both its base and its tax.'
 		);
 	}
+
+	/**
+	 * Balance exactly equal to the order total must pay the order in full.
+	 *
+	 * Reported on 1.7.5 (NL, 21% VAT, tax_inclusive_wallet, auto-deduct): with
+	 * `>=` an equal balance took the partial path, which hides the wallet gateway;
+	 * grossing the €10.00 fee down by 1.21 re-rounded to €9.99, leaving €0.01 on
+	 * the order for iDEAL and €0.01 in the wallet.
+	 */
+	public function test_balance_equal_to_total_pays_in_full() {
+		WC_Tax::_update_tax_rate( $this->rate_id, array( 'tax_rate' => '21.0000' ) );
+
+		$product = new WC_Product_Simple();
+		$product->set_regular_price( 10.00 );
+		$product->set_tax_status( 'taxable' );
+		$product->save();
+		woo_wallet()->wallet->credit( $this->user_id, 10.00, 'Test float' );
+		WC()->cart->add_to_cart( $product->get_id(), 1 );
+		WC()->cart->calculate_totals();
+
+		$this->assertFalse( is_enable_wallet_partial_payment(), 'An equal balance must not trigger a partial payment.' );
+		$this->assertTrue( is_full_payment_through_wallet(), 'An equal balance covers the order, so the wallet gateway is offered.' );
+		$this->assertArrayNotHasKey( '_via_wallet_partial_payment', WC()->cart->get_fees() );
+		$this->assertEqualsWithDelta( 10.00, (float) WC()->cart->get_total( 'edit' ), 0.001, 'Nothing may be left for another gateway.' );
+	}
 }
