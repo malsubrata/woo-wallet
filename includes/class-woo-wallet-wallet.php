@@ -1272,11 +1272,14 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 * Used by the credit (wallet_cashback()) and by "Recalculate order cashback", so both
 		 * work from the same amount.
 		 *
-		 * @param WC_Order $order The order.
+		 * @param WC_Order   $order    The order.
+		 * @param float|null $credited What its coupon rows already credited (Recalculate). Returned when
+		 *                             no cashback coupon is left on the order, instead of the amount
+		 *                             stored at checkout, so a removed coupon moves no money.
 		 * @return float
 		 * @since 1.7.6
 		 */
-		public function get_order_coupon_cashback_amount( $order ): float {
+		public function get_order_coupon_cashback_amount( $order, ?float $credited = null ): float {
 			if ( 'yes' === woo_wallet()->settings_api->get_option( 'woo_wallet_legacy_coupon_cashback_total_mutation', '_wallet_settings_credit', 'no' ) ) {
 				// Legacy path: trust the checkout-frozen meta value.
 				$amount = (float) $order->get_meta( '_coupon_cashback_amount' );
@@ -1284,9 +1287,12 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				// R7 path: recompute from the live order's coupons so order edits are reflected;
 				// the stored meta covers historical orders that pre-date live recompute.
 				$amount = $this->compute_order_coupon_cashback( $order );
-				$amount = $amount ? $amount : (float) $order->get_meta( '_coupon_cashback_amount' );
+				if ( ! $amount && null === $credited ) {
+					$amount = (float) $order->get_meta( '_coupon_cashback_amount' );
+				}
 			}
-			return $amount ? (float) apply_filters( 'woo_wallet_coupon_cashback_amount', $amount, $order ) : 0.0;
+			// $credited is returned as is: it was filtered when it was credited.
+			return $amount ? (float) apply_filters( 'woo_wallet_coupon_cashback_amount', $amount, $order ) : (float) $credited;
 		}
 
 		/**
@@ -1861,7 +1867,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 * Flag an order's wallet share as refunded in full (the claim before the credit).
 		 *
 		 * Also records whether the order was unpaid at that moment (pending, on-hold, failed,
-		 * cancelled, refunded): a later move to a paid status would then complete it without
+		 * cancelled, refunded, or a custom status with no payment date): a later move to a paid status would then complete it without
 		 * its wallet share, so get_partial_payment_review_state() holds it. A share refunded
 		 * on a paid order is the merchant's decision and is not held. Orders refunded before
 		 * 1.7.6 carry no marker and are left alone. The caller saves the order.
@@ -1873,8 +1879,10 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		public function mark_partial_payment_refunded( $order ): void {
 			$order->update_meta_data( '_woo_wallet_partial_payment_refunded', true );
 			// Named, not "outside wc_get_is_paid_statuses()": a paid order may sit in a custom
-			// status ("shipped") that the store never registered as paid.
-			if ( $order->has_status( array( 'checkout-draft', 'pending', 'on-hold', 'failed', 'cancelled', 'refunded' ) ) ) {
+			// status ("shipped") that the store never registered as paid. There, the payment date
+			// tells it from an unpaid custom status ("awaiting payment").
+			if ( $order->has_status( array( 'checkout-draft', 'pending', 'on-hold', 'failed', 'cancelled', 'refunded' ) )
+				|| ( ! $order->has_status( wc_get_is_paid_statuses() ) && ! $order->get_date_paid( 'edit' ) ) ) {
 				$order->update_meta_data( '_woo_wallet_partial_payment_refunded_unpaid', true );
 			}
 		}

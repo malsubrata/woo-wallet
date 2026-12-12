@@ -1568,10 +1568,11 @@ if ( ! function_exists( 'get_total_order_cashback_amount' ) ) {
 	/**
 	 * Get total cashback amount of an order.
 	 *
-	 * @param int $order_id order_id.
+	 * @param int           $order_id  order_id.
+	 * @param string[]|null $meta_keys Count only the rows listed in these order metas (1.7.6). Null: all, filtered.
 	 * @return float
 	 */
-	function get_total_order_cashback_amount( $order_id ) {
+	function get_total_order_cashback_amount( $order_id, $meta_keys = null ) {
 		$order                 = wc_get_order( $order_id );
 		$total_cashback_amount = 0;
 		if ( $order ) {
@@ -1580,7 +1581,7 @@ if ( ! function_exists( 'get_total_order_cashback_amount' ) ) {
 			// Coerce to array — supports both the legacy scalar (pre-1.6.1) and
 			// the new array-of-ids format introduced in 1.6.1 (R1).
 			// Adjustment rows (Recalculate) count too, signed by type: a debit adjustment lowers the total (1.7.6).
-			foreach ( array( '_general_cashback_transaction_id', '_coupon_cashback_transaction_id', '_cashback_adjustment_transaction_id' ) as $meta_key ) {
+			foreach ( $meta_keys ?? array( '_general_cashback_transaction_id', '_coupon_cashback_transaction_id', '_cashback_adjustment_transaction_id' ) as $meta_key ) {
 				$val = $order->get_meta( $meta_key, true );
 				if ( is_array( $val ) ) {
 					foreach ( $val as $id ) {
@@ -1627,7 +1628,7 @@ if ( ! function_exists( 'get_total_order_cashback_amount' ) ) {
 				}
 			}
 		}
-		return apply_filters( 'woo_wallet_total_order_cashback_amount', $total_cashback_amount );
+		return null === $meta_keys ? apply_filters( 'woo_wallet_total_order_cashback_amount', $total_cashback_amount ) : $total_cashback_amount;
 	}
 }
 

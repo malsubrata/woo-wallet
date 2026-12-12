@@ -1395,7 +1395,7 @@ if ( ! class_exists( 'Woo_Wallet_Admin' ) ) {
 			// or recalculating takes it back (1.7.6). Only if it was credited: this action never
 			// grants a coupon cashback the credit path withheld.
 			if ( $order->get_meta( '_coupon_cashback_transaction_id' ) ) {
-				$new_cashback += woo_wallet()->wallet->get_order_coupon_cashback_amount( $order );
+				$new_cashback += woo_wallet()->wallet->get_order_coupon_cashback_amount( $order, (float) get_total_order_cashback_amount( $order->get_id(), array( '_coupon_cashback_transaction_id' ) ) );
 			}
 
 			// Sum the existing credited rows via the array-aware reader.

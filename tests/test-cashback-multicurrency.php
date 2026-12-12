@@ -746,4 +746,175 @@ class Test_Cashback_Multicurrency extends WP_UnitTestCase {
 			$this->assertEqualsWithDelta( $expected, (float) wc_get_order( $order->get_id() )->get_meta( '_wallet_cashback' ), 0.0001, $currency );
 		}
 	}
+
+	/**
+	 * N2: the re-read under a lock must not come from any cache: neither the order's meta
+	 * nor its own fields. WOO_WALLET_TEST_HPOS=1 repeats this with HPOS data caching on.
+	 */
+	public function test_get_order_for_update_bypasses_hpos_datastore_cache() {
+		global $wpdb;
+		$hpos = \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled();
+		$this->assertSame( (bool) getenv( 'WOO_WALLET_TEST_HPOS' ), $hpos, 'The suite runs on the storage it was asked for.' );
+		foreach ( array( false, true ) as $row_evicted ) {
+			$order = $this->make_order( $this->product(), 'INR' );
+			$id    = $order->get_id();
+			$order->set_transaction_id( 'before' );
+			$order->save();
+			wc_get_order( $id )->get_meta( 'marker' ); // Every cache holds the old copy.
+			if ( $hpos ) {
+				$wpdb->update( $wpdb->prefix . 'wc_orders', array( 'transaction_id' => 'after' ), array( 'id' => $id ) ); // phpcs:ignore WordPress.DB
+				$wpdb->insert( $wpdb->prefix . 'wc_orders_meta', array( 'order_id' => $id, 'meta_key' => 'marker', 'meta_value' => 'set' ) ); // phpcs:ignore WordPress.DB
+				if ( $row_evicted ) { // WooCommerce's own clear then leaves the stale meta behind.
+					wc_get_container()->get( \Automattic\WooCommerce\Caching\WPCacheEngine::class )->delete_cached_object( (string) $id, 'orders_data' );
+				}
+			} else {
+				$wpdb->update( $wpdb->postmeta, array( 'meta_value' => 'after' ), array( 'post_id' => $id, 'meta_key' => '_transaction_id' ) ); // phpcs:ignore WordPress.DB
+				$wpdb->insert( $wpdb->postmeta, array( 'post_id' => $id, 'meta_key' => 'marker', 'meta_value' => 'set' ) ); // phpcs:ignore WordPress.DB
+			}
+			$fresh = WOO_Wallet_Helper::get_order_for_update( $id );
+			$this->assertSame( 'set', $fresh->get_meta( 'marker' ) );
+			$this->assertSame( 'after', $fresh->get_transaction_id() );
+		}
+	}
+
+	/**
+	 * N1: "Pay for order" submitted twice. The other request paid while this one waited for
+	 * the order lock: this one debits nothing. Alone, the order is debited exactly once.
+	 */
+	public function test_wallet_gateway_debits_once_when_other_request_paid_while_waiting() {
+		global $wpdb;
+		foreach ( array( 'USD', 'KWD', 'INR' ) as $currency ) {
+			foreach ( array( true, false ) as $paid_meanwhile ) {
+				$order = $this->make_order( $this->product(), $currency ); // 100 USD.
+				$user  = $order->get_customer_id();
+				$id    = $order->get_id();
+				$order->set_payment_method( 'wallet' );
+				$order->set_transaction_id( '' );
+				$order->save();
+				woo_wallet()->wallet->credit( $user, 300, 'seed', array( 'currency' => 'USD' ) );
+				$done = ! $paid_meanwhile;
+				add_filter(
+					'woo_wallet_db_lock_timeout',
+					function ( $timeout ) use ( &$done, $id, $wpdb ) {
+						if ( ! $done ) {
+							$done = true;
+							if ( \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled() ) {
+								$wpdb->update( $wpdb->prefix . 'wc_orders', array( 'transaction_id' => '999999' ), array( 'id' => $id ) ); // phpcs:ignore WordPress.DB
+							} else {
+								$wpdb->delete( $wpdb->postmeta, array( 'post_id' => $id, 'meta_key' => '_transaction_id' ) ); // phpcs:ignore WordPress.DB
+								$wpdb->insert( $wpdb->postmeta, array( 'post_id' => $id, 'meta_key' => '_transaction_id', 'meta_value' => '999999' ) ); // phpcs:ignore WordPress.DB
+							}
+						}
+						return $timeout;
+					}
+				);
+				do_action( 'woocommerce_pre_payment_complete', $id, '' );
+				do_action( 'woocommerce_pre_payment_complete', $id, '' );
+				remove_all_filters( 'woo_wallet_db_lock_timeout' );
+				$this->assertEqualsWithDelta( $paid_meanwhile ? 300.0 : 200.0, $this->ledger( $user ), 0.01, $currency );
+			}
+		}
+	}
+
+	/**
+	 * N1: a listener that throws after the debit must not lose the proof of payment.
+	 */
+	public function test_wallet_gateway_keeps_transaction_id_when_listener_throws() {
+		$order = $this->make_order( $this->product(), 'INR' );
+		$order->set_payment_method( 'wallet' );
+		$order->save();
+		$user = $order->get_customer_id();
+		woo_wallet()->wallet->credit( $user, 300, 'seed', array( 'currency' => 'USD' ) );
+		$boom = function () {
+			throw new Exception( 'listener' );
+		};
+		add_action( 'woo_wallet_payment_processed', $boom );
+		wc_get_order( $order->get_id() )->payment_complete();
+		remove_action( 'woo_wallet_payment_processed', $boom );
+		wc_get_order( $order->get_id() )->payment_complete();
+		$this->assertEqualsWithDelta( 200.0, $this->ledger( $user ), 0.01, 'Debited once, the retry completes the order.' );
+		$this->assertTrue( wc_get_order( $order->get_id() )->is_paid() );
+	}
+
+	/**
+	 * N4: the cashback coupon is taken off a credited order. Recalculate moves nothing,
+	 * whatever the checkout stored (tax-inclusive 12.10, or nothing), filters included.
+	 */
+	public function test_recalculate_after_coupon_removed_moves_nothing() {
+		require_once WOO_WALLET_ABSPATH . 'includes/class-woo-wallet-admin.php';
+		$this->settings( array( 'cashback_rule' => 'product' ) );
+		$this->cashback_coupon( 'n4cashback', 10 );
+		$product = $this->product( 100, 5 );
+		$double  = function ( $amount ) {
+			return $amount * 2;
+		};
+		foreach ( array( 'USD' => 10.0, 'KWD' => 3.058, 'INR' => 830.0 ) as $currency => $ten_usd ) {
+			foreach ( array( 0, 1.21 ) as $stored ) {
+				foreach ( array( false, true ) as $filtered ) {
+					$order = $this->make_order( $product, $currency );
+					$user  = $order->get_customer_id();
+					$item  = new WC_Order_Item_Coupon();
+					$item->set_code( 'n4cashback' );
+					$item->set_discount( $ten_usd );
+					$order->add_item( $item );
+					if ( $stored ) {
+						$order->update_meta_data( '_coupon_cashback_amount', $ten_usd * $stored );
+					}
+					$order->save();
+					if ( $filtered ) {
+						add_filter( 'woo_wallet_coupon_cashback_amount', $double );
+					}
+					$order->update_status( 'completed' );
+					$expected = $filtered ? 25.0 : 15.0;
+					$this->assertEqualsWithDelta( $expected, $this->ledger( $user ), 0.01, "$currency credited" );
+					$order = wc_get_order( $order->get_id() );
+					foreach ( $order->get_coupons() as $item_id => $coupon ) {
+						$order->remove_item( $item_id );
+					}
+					$order->save();
+					Woo_Wallet_Admin::instance()->recalculate_order_cashback( wc_get_order( $order->get_id() ) );
+					remove_filter( 'woo_wallet_coupon_cashback_amount', $double );
+					$this->assertEqualsWithDelta( $expected, $this->ledger( $user ), 0.01, "$currency stored x$stored" );
+				}
+			}
+		}
+	}
+
+	/**
+	 * N5: the retry no longer has the cashback coupon. Its fee line and stored amount go too.
+	 */
+	public function test_store_api_retry_without_cashback_coupon_drops_fee() {
+		$this->settings( array( 'cashback_rule' => 'product' ) );
+		if ( is_null( WC()->cart ) ) {
+			WC()->initialize_cart();
+		}
+		$this->cashback_coupon( 'n5cashback', 10 );
+		$product = $this->product( 100 );
+		foreach ( array( 'USD', 'KWD', 'INR' ) as $currency ) {
+			self::$active = $currency;
+			$user         = self::factory()->user->create( array( 'role' => 'customer' ) );
+			wp_set_current_user( $user );
+			WC()->cart->empty_cart();
+			WC()->cart->add_to_cart( $product->get_id(), 1 );
+			WC()->cart->apply_coupon( 'n5cashback' );
+			WC()->cart->calculate_totals();
+			$order = $this->make_order( $product, $currency, $user );
+			foreach ( $order->get_items() as $item ) {
+				$item->set_subtotal( 100 );
+				$item->set_total( 90 );
+				$item->save();
+			}
+			do_action( 'woocommerce_store_api_checkout_order_processed', wc_get_order( $order->get_id() ) );
+			$this->assertEqualsWithDelta( 100.0, (float) wc_get_order( $order->get_id() )->get_total(), 0.001, $currency );
+			WC()->cart->remove_coupons();
+			WC()->cart->calculate_totals();
+
+			do_action( 'woocommerce_store_api_checkout_order_processed', wc_get_order( $order->get_id() ) );
+
+			$fresh = wc_get_order( $order->get_id() );
+			$this->assertCount( 0, $fresh->get_fees(), $currency );
+			$this->assertEqualsWithDelta( 90.0, (float) $fresh->get_total(), 0.001, $currency );
+			$this->assertSame( '', $fresh->get_meta( '_coupon_cashback_amount' ), $currency );
+		}
+	}
 }

@@ -213,6 +213,21 @@ class WOO_Wallet_Helper {
 
 		wp_cache_delete( 'order-' . $order_id, 'orders' );
 		wp_cache_delete( $order_id, 'posts' );
+		wp_cache_delete( $order_id, 'post_meta' ); // Posts storage reads order props (transaction id, payment method) from here.
+
+		// WooCommerce's optional "HPOS Data Caching" keeps the order row and its meta in two more
+		// caches, which even read_meta_data( true ) reads from (1.7.6). Cleared one by one: the order
+		// store's own clear skips the meta when the order row is no longer cached.
+		foreach ( array( 'OrdersTableDataStoreMeta', 'OrdersTableDataStore' ) as $store ) {
+			$store = 'Automattic\WooCommerce\Internal\DataStores\Orders\\' . $store;
+			if ( method_exists( $store, 'clear_cached_data' ) && function_exists( 'wc_get_container' ) ) {
+				try {
+					wc_get_container()->get( $store )->clear_cached_data( array( $order_id ) );
+				} catch ( Exception $e ) { // phpcs:ignore Generic.CodeAnalysis.EmptyStatement.DetectedCatch
+					// Container unavailable: nothing was cached through it.
+				}
+			}
+		}
 
 		if ( class_exists( '\Automattic\WooCommerce\Caches\OrderCache' ) && function_exists( 'wc_get_container' ) ) {
 			try {

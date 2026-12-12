@@ -835,6 +835,20 @@ JS;
 					$_coupon_cashback_amount += WC()->cart->get_coupon_discount_amount( $code, WC()->cart->display_cart_ex_tax );
 				}
 			}
+			// A retried checkout reuses the order and keeps what the last attempt wrote (our fee line
+			// is not a cart fee, so WooCommerce sees no fee change). Drop it first: the line is
+			// replaced, never doubled, and goes away if the cashback coupon was swapped out.
+			$stale_fee = false;
+			foreach ( $order->get_fees() as $item_id => $item ) {
+				if ( $item->get_meta( '_wc_wallet_cashback_fee' ) ) {
+					$order->remove_item( $item_id );
+					$stale_fee = true;
+				}
+			}
+			if ( ! $_coupon_cashback_amount && ( $stale_fee || $order->get_meta( '_coupon_cashback_amount' ) ) ) {
+				$order->delete_meta_data( '_coupon_cashback_amount' );
+				$stale_fee ? $order->calculate_totals( false ) : $order->save(); // calculate_totals() saves.
+			}
 			if ( $_coupon_cashback_amount ) {
 				// Always snapshot the coupon cashback amount for the credit-time recompute fallback.
 				WOO_Wallet_Helper::update_order_meta_data( $order, '_coupon_cashback_amount', $_coupon_cashback_amount );
@@ -853,13 +867,6 @@ JS;
 				} else {
 					// New path: attach a non-discount fee item so the total reflects the
 					// cashback amount without rewriting discount_total / order total fields.
-					// A retried block checkout reuses the order and keeps this line (it is not a
-					// cart fee, so WooCommerce sees no fee change): replace it, never add a second.
-					foreach ( $order->get_fees() as $item_id => $item ) {
-						if ( $item->get_meta( '_wc_wallet_cashback_fee' ) ) {
-							$order->remove_item( $item_id );
-						}
-					}
 					$fee = new WC_Order_Item_Fee();
 					$fee->set_name( __( 'Wallet Cashback (coupon)', 'woo-wallet' ) );
 					$fee->set_amount( $_coupon_cashback_amount );

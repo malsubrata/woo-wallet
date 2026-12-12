@@ -112,3 +112,23 @@ if ( class_exists( 'WC_Install' ) ) {
 if ( class_exists( 'Woo_Wallet_Install' ) ) {
 	Woo_Wallet_Install::install();
 }
+
+// WOO_WALLET_TEST_HPOS=1 runs the suite on high-performance order storage with WooCommerce's
+// "HPOS Data Caching" on: the setup where a stale order is easiest to read. Default: posts storage.
+$woo_wallet_test_hpos = getenv( 'WOO_WALLET_TEST_HPOS' ) ? 'yes' : 'no';
+if ( 'yes' === $woo_wallet_test_hpos ) {
+	wc_get_container()->get( \Automattic\WooCommerce\Internal\DataStores\Orders\DataSynchronizer::class )->create_database_tables();
+	// The framework recreates the WordPress tables, so order ids restart, but not these: rows a
+	// former run committed would attach to new orders (an old refund made a new one fail).
+	foreach ( array( 'wc_orders', 'wc_orders_meta', 'wc_order_addresses', 'wc_order_operational_data' ) as $woo_wallet_test_table ) {
+		$wpdb->query( "DELETE FROM {$wpdb->prefix}{$woo_wallet_test_table}" ); // phpcs:ignore WordPress.DB
+	}
+}
+foreach ( array( 'woocommerce_custom_orders_table_enabled', 'woocommerce_hpos_datastore_caching_enabled' ) as $woo_wallet_test_option ) {
+	tests_add_filter(
+		'pre_option_' . $woo_wallet_test_option,
+		function () use ( $woo_wallet_test_hpos ) {
+			return $woo_wallet_test_hpos;
+		}
+	);
+}
