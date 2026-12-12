@@ -1514,8 +1514,9 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 * holds the order again, and so does any later change of debit or fee. Also holds
 		 * an order whose wallet share was refunded by a cancellation and that a gateway
 		 * then moved to a paid status, and one whose wallet share was refunded and that was
-		 * then reopened or resumed (the debit is refused, never taken twice). Orders with no
-		 * debit row of their own to compare, and orders refunded any other way, are left alone.
+		 * then reopened or resumed (the debit is refused, never taken twice), and one whose
+		 * wallet share was refunded while it was unpaid. Orders with no debit row of their own
+		 * to compare, and orders whose wallet share was refunded while paid, are left alone.
 		 *
 		 * Hooked at priority 11 on processing/completed: after the payment_complete-mode
 		 * debit (maybe_debit_partial_payment_on_status, 10), before cashback (12).
@@ -1568,12 +1569,27 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			if ( ! in_array( $status, array( 'processing', 'completed' ), true ) ) {
 				return $status;
 			}
-			$order_id = $order instanceof WC_Order ? $order->get_id() : absint( $order );
-			$fresh    = $order_id ? WOO_Wallet_Helper::get_order_for_update( $order_id ) : false;
-			if ( ! $fresh || '' === $this->get_partial_payment_review_state( $fresh ) ) {
+			// WooCommerce also asks this filter, on every status change of an order with no
+			// date_paid, which status counts as paid (WC_Order::maybe_set_date_paid()). Answering
+			// on-hold there would stamp date_paid on an order merely awaiting payment (cheque,
+			// bank transfer). payment_complete() sets date_paid before it asks, so an instance
+			// without one is that query: leave the answer alone.
+			if ( $instance instanceof WC_Order && ! $instance->get_date_paid( 'edit' ) ) {
 				return $status;
 			}
-			$fresh->add_order_note( __( 'The wallet amount on this order was not fully paid from the wallet. Held for review.', 'woo-wallet' ) );
+			$order_id = $order instanceof WC_Order ? $order->get_id() : absint( $order );
+			$fresh    = $order_id ? WOO_Wallet_Helper::get_order_for_update( $order_id ) : false;
+			$state    = $fresh ? $this->get_partial_payment_review_state( $fresh ) : '';
+			if ( '' === $state ) {
+				return $status;
+			}
+			// One note per review state: gateways replay payment_complete() (webhook after the
+			// return redirect) and other code may ask this filter too.
+			if ( $fresh->get_meta( '_woo_wallet_partial_payment_review_noted' ) !== $state ) {
+				$fresh->update_meta_data( '_woo_wallet_partial_payment_review_noted', $state );
+				$fresh->save_meta_data();
+				$fresh->add_order_note( __( 'The wallet amount on this order was not fully paid from the wallet. Held for review.', 'woo-wallet' ) );
+			}
 			return 'on-hold';
 		}
 
@@ -1598,8 +1614,9 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				// link racing a COD checkout): the wallet share is back in the wallet.
 				if ( $order->get_meta( '_woo_wallet_partial_payment_cancel_reversed' ) && $fee > 0 ) {
 					$state = 'cancelled:' . wc_format_decimal( $fee );
-				} elseif ( $order->get_meta( '_woo_wallet_partial_payment_redebit_refused' ) && $fee > 0 ) {
-					// Refunded, then resumed or reopened: the debit was refused (1.7.6).
+				} elseif ( $fee > 0 && ( $order->get_meta( '_woo_wallet_partial_payment_redebit_refused' ) || $order->get_meta( '_woo_wallet_partial_payment_refunded_unpaid' ) ) ) {
+					// Refunded, then resumed or reopened (the debit was refused), or refunded while
+					// unpaid and then paid by the other gateway without its wallet share (1.7.6).
 					$state = 'refunded:' . wc_format_decimal( $fee );
 				}
 			} elseif ( $order->get_meta( '_partial_pay_through_wallet_compleate' ) ) {
@@ -1829,6 +1846,26 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		}
 
 		/**
+		 * Flag an order's wallet share as refunded in full (the claim before the credit).
+		 *
+		 * Also records whether the order was unpaid at that moment (pending, on-hold, failed,
+		 * cancelled, refunded): a later move to a paid status would then complete it without
+		 * its wallet share, so get_partial_payment_review_state() holds it. A share refunded
+		 * on a paid order is the merchant's decision and is not held. Orders refunded before
+		 * 1.7.6 carry no marker and are left alone. The caller saves the order.
+		 *
+		 * @param WC_Order $order Order, as the caller will save it.
+		 * @return void
+		 * @since 1.7.6
+		 */
+		public function mark_partial_payment_refunded( $order ): void {
+			$order->update_meta_data( '_woo_wallet_partial_payment_refunded', true );
+			if ( ! $order->has_status( wc_get_is_paid_statuses() ) ) {
+				$order->update_meta_data( '_woo_wallet_partial_payment_refunded_unpaid', true );
+			}
+		}
+
+		/**
 		 * Wallet amount the customer actually paid for an order, in the order currency.
 		 *
 		 * The amount the live debit was taken for, not the "Via wallet" fee line now on the
@@ -2024,7 +2061,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				$locked_order->update_meta_data( '_woo_wallet_partial_refunded_total', $new_total );
 				$locked_order->update_meta_data( '_woo_wallet_partial_refund_ids', $processed );
 				if ( $new_total + 1e-6 >= $via_wallet ) { // Same tolerance as prepare_partial_payment_reversal().
-					$locked_order->update_meta_data( '_woo_wallet_partial_payment_refunded', true );
+					$this->mark_partial_payment_refunded( $locked_order );
 				}
 				$locked_order->save();
 				if ( $reversal['amount'] <= 0 ) {
@@ -2128,7 +2165,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 							}
 
 							// Claim before credit — first holder wins permanently.
-							$locked_order->update_meta_data( '_woo_wallet_partial_payment_refunded', true );
+							$this->mark_partial_payment_refunded( $locked_order );
 							$locked_order->update_meta_data( '_woo_wallet_partial_refunded_total', $already_refunded + $refund_gross );
 							$locked_order->delete_meta_data( '_partial_pay_through_wallet_compleate' );
 							if ( $reversal ) {
@@ -2169,16 +2206,36 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			}
 
 			/** Debit cashback amount * */
-			if ( ! apply_filters( 'woo_wallet_debit_cashback_upon_cancellation', get_total_order_cashback_amount( $order_id ) ) ) {
+			// Under the per-order cashback lock, like process_refunded_order(): Recalculate
+			// (adjust_cashback) and a late credit (wallet_cashback) take it too, so the total
+			// read here cannot change before the clawback is written (1.7.6). Lock order is
+			// cashback lock, then the user lock inside execute_cashback_clawback().
+			$lock_name    = 'woo_wallet_cashback_' . absint( $order_id );
+			$lock_timeout = (int) apply_filters( 'woo_wallet_db_lock_timeout', 5, $order->get_customer_id() );
+			$got_lock     = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $lock_name, $lock_timeout ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+			if ( '1' !== $got_lock && 1 !== $got_lock ) {
+				$total_cashback_amount = (float) get_total_order_cashback_amount( $order_id );
+				if ( $total_cashback_amount > 0 ) {
+					$this->add_clawback_not_completed_note( $order, $total_cashback_amount );
+				}
 				return;
 			}
 
-			$total_cashback_amount = get_total_order_cashback_amount( $order_id );
-			if ( ! $total_cashback_amount ) {
-				return;
-			}
+			try {
+				$order = WOO_Wallet_Helper::get_order_for_update( $order_id );
+				if ( ! $order || ! apply_filters( 'woo_wallet_debit_cashback_upon_cancellation', get_total_order_cashback_amount( $order_id ) ) ) {
+					return;
+				}
 
-			$this->execute_cashback_clawback( $order, $total_cashback_amount, 'cancelled' );
+				$total_cashback_amount = get_total_order_cashback_amount( $order_id );
+				if ( ! $total_cashback_amount ) {
+					return;
+				}
+
+				$this->execute_cashback_clawback( $order, $total_cashback_amount, 'cancelled' );
+			} finally {
+				$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+			}
 		}
 
 		/**

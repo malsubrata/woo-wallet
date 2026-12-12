@@ -473,6 +473,40 @@ class Test_Cashback_Multicurrency extends WP_UnitTestCase {
 	}
 
 	/**
+	 * M3: the cancel clawback runs under the per-order cashback lock that Recalculate and
+	 * the cashback credit take. While another request holds it, the cancel takes nothing
+	 * and leaves a "did not complete" note (it used to read the total and claw unlocked,
+	 * racing Recalculate's delta).
+	 */
+	public function test_cancel_clawback_waits_for_the_cashback_lock() {
+		$this->settings( array( 'cashback_rule' => 'product' ) );
+		$order = $this->make_order( $this->product( 100, 5 ), 'KWD' );
+		$user  = $order->get_customer_id();
+		woo_wallet()->wallet->credit( $user, 100, 'seed', array( 'currency' => 'USD' ) );
+		$order->update_status( 'completed' );
+		$this->assertEqualsWithDelta( 105.0, $this->ledger( $user ), 0.01 );
+
+		$other   = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		$lock    = 'woo_wallet_cashback_' . $order->get_id();
+		$timeout = function () {
+			return 0;
+		};
+		$this->assertSame( '1', (string) $other->get_var( $other->prepare( 'SELECT GET_LOCK(%s, 0)', $lock ) ) );
+		add_filter( 'woo_wallet_db_lock_timeout', $timeout );
+		try {
+			wc_get_order( $order->get_id() )->update_status( 'cancelled' );
+		} finally {
+			remove_filter( 'woo_wallet_db_lock_timeout', $timeout );
+			$other->get_var( $other->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+			$other->close();
+		}
+
+		$this->assertEqualsWithDelta( 105.0, $this->ledger( $user ), 0.01, 'Nothing clawed while locked.' );
+		$notes = wp_list_pluck( wc_get_order_notes( array( 'order_id' => $order->get_id() ) ), 'content' );
+		$this->assertNotEmpty( preg_grep( '/did not complete/', $notes ) );
+	}
+
+	/**
 	 * A 1.7.5 row (5 KWD = 16.35 USD / 5 INR = 0.06 USD) corrected by Recalculate,
 	 * then cancelled, reopened to completed (credits 5 USD afresh) and cancelled again:
 	 * nets to the seed. A stale adjustment id would skew the second cancel — KWD claws

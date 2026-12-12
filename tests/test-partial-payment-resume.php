@@ -618,6 +618,71 @@ class Test_Partial_Payment_Resume extends WP_UnitTestCase {
 	}
 
 	/**
+	 * M1: a full WooCommerce refund returns the wallet share (the order is already
+	 * `refunded` when the hook runs). A gateway or plugin then moves it back to processing:
+	 * held, no re-debit; an admin's manual change releases it. Base, stronger and weaker
+	 * order currency, raw ledger SUM.
+	 */
+	public function test_wc_full_refund_then_reopen_is_held() {
+		foreach ( array( 'USD', 'KWD', 'INR' ) as $currency ) {
+			$rate = self::$rates[ $currency ];
+			woo_wallet()->wallet->credit( $this->user_id, 200, 'seed' );
+			$before = $this->raw();
+			$order  = $this->make_order( 50 * $rate, $currency );
+			$order->set_total( 100 * $rate );
+			$order->save();
+			$this->checkout( $order->get_id() );
+			$this->assertEqualsWithDelta( $before - 50, $this->raw(), 0.01, "$currency debit" );
+			wc_get_order( $order->get_id() )->update_status( 'processing' );
+
+			$refund = wc_create_refund(
+				array(
+					'order_id' => $order->get_id(),
+					'amount'   => wc_get_order( $order->get_id() )->get_total(), // Stored total: 100 * 0.3058 overshoots it in float.
+				)
+			);
+			$this->assertNotWPError( $refund, $currency );
+			$this->assertSame( 'refunded', $this->status( $order->get_id() ), $currency );
+			$this->assertEqualsWithDelta( $before, $this->raw(), 0.01, "$currency wallet share refunded" );
+
+			wc_get_order( $order->get_id() )->update_status( 'processing' ); // Non-manual.
+			$this->assertSame( 'on-hold', $this->status( $order->get_id() ), "$currency held" );
+			$this->assertEqualsWithDelta( $before, $this->raw(), 0.01, "$currency no re-debit" );
+
+			wc_get_order( $order->get_id() )->update_status( 'processing', '', true ); // Admin.
+			$this->assertSame( 'processing', $this->status( $order->get_id() ), "$currency released" );
+			$this->assertEqualsWithDelta( $before, $this->raw(), 0.01, "$currency release moves no money" );
+		}
+	}
+
+	/**
+	 * M2: WooCommerce asks the payment-complete status filter, on every status change of
+	 * an order without date_paid, which status counts as paid. A held (failed-debit) order
+	 * moved to on-hold must not be stamped paid, and replayed payment_complete() calls add
+	 * no further hold note (one per review state, not one per call).
+	 */
+	public function test_held_order_is_not_stamped_paid_and_noted_once() {
+		woo_wallet()->wallet->credit( $this->user_id, 10, 'seed' );
+		$order = $this->make_order( 50 );
+		$this->checkout( $order->get_id() ); // Debit refused: on-hold.
+		$this->assertSame( 'on-hold', $this->status( $order->get_id() ) );
+		$this->assertNull( wc_get_order( $order->get_id() )->get_date_paid(), 'Nothing was paid.' );
+
+		$held_notes = function () use ( $order ) {
+			$notes = wc_get_order_notes( array( 'order_id' => $order->get_id() ) );
+			return count( array_filter( $notes, function ( $n ) { return false !== strpos( $n->content, 'Held for review' ); } ) );
+		};
+		wc_get_order( $order->get_id() )->payment_complete( 'txn_m2' );
+		$after_first = $held_notes();
+		wc_get_order( $order->get_id() )->payment_complete( 'txn_m2' );
+		wc_get_order( $order->get_id() )->payment_complete( 'txn_m2' );
+
+		$this->assertSame( 'on-hold', $this->status( $order->get_id() ) );
+		$this->assertSame( $after_first, $held_notes(), 'Replays add no hold note.' );
+		$this->assertEqualsWithDelta( 10.0, $this->raw(), 0.001 );
+	}
+
+	/**
 	 * Customer's cancel link races a COD checkout: the cancel refunds the wallet share,
 	 * then COD moves the order to processing. It must end on-hold.
 	 */

@@ -260,7 +260,7 @@ if ( ! class_exists( 'Woo_Wallet_Ajax' ) ) {
 				$already_refunded       = (float) $order->get_meta( '_woo_wallet_partial_refunded_total' );
 				$refund_gross           = max( 0.0, $partial_payment_amount - $already_refunded );
 				if ( $refund_gross <= 0 ) {
-					$order->update_meta_data( '_woo_wallet_partial_payment_refunded', true );
+					woo_wallet()->wallet->mark_partial_payment_refunded( $order );
 					$order->delete_meta_data( '_partial_pay_through_wallet_compleate' );
 					$order->save();
 					wp_send_json( $response );
@@ -274,7 +274,7 @@ if ( ! class_exists( 'Woo_Wallet_Ajax' ) ) {
 				}
 
 				// Claim before credit — first click wins.
-				$order->update_meta_data( '_woo_wallet_partial_payment_refunded', true );
+				woo_wallet()->wallet->mark_partial_payment_refunded( $order );
 				$order->update_meta_data( '_woo_wallet_partial_refunded_total', $already_refunded + $refund_gross );
 				$order->delete_meta_data( '_partial_pay_through_wallet_compleate' );
 				$order->save();

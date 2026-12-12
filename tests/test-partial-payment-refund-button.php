@@ -161,6 +161,41 @@ class Test_Partial_Payment_Refund_Button extends WP_Ajax_UnitTestCase {
 	}
 
 	/**
+	 * Wallet share refunded with the button while the order is still unpaid (pending), then
+	 * the other gateway completes it: it would be processing without its wallet share. Held
+	 * for review instead, and nothing is debited again (1.7.6).
+	 */
+	public function test_refund_on_unpaid_order_then_payment_complete_is_held() {
+		$order             = $this->make_debited_order();
+		$_POST['order_id'] = $order->get_id();
+		$_POST['security'] = wp_create_nonce( 'order-item' );
+		$this->dispatch();
+		$this->assertEquals( 200.0, $this->balance() );
+
+		wc_get_order( $order->get_id() )->payment_complete( 'txn_m1' );
+
+		$this->assertSame( 'on-hold', WOO_Wallet_Helper::get_order_for_update( $order->get_id() )->get_status() );
+		$this->assertEquals( 200.0, $this->balance() );
+	}
+
+	/**
+	 * Control: the merchant refunds the wallet share of an order that is already paid
+	 * (processing). An automatic move to completed afterwards is not held.
+	 */
+	public function test_refund_on_paid_order_then_auto_complete_is_not_held() {
+		$order = $this->make_debited_order();
+		$order->update_status( 'processing' );
+		$_POST['order_id'] = $order->get_id();
+		$_POST['security'] = wp_create_nonce( 'order-item' );
+		$this->dispatch();
+		$this->assertEquals( 200.0, $this->balance() );
+
+		wc_get_order( $order->get_id() )->update_status( 'completed' );
+
+		$this->assertSame( 'completed', WOO_Wallet_Helper::get_order_for_update( $order->get_id() )->get_status() );
+	}
+
+	/**
 	 * The button reverses the stored base amount, not a fresh FX conversion.
 	 */
 	public function test_uses_stored_base_amount() {
