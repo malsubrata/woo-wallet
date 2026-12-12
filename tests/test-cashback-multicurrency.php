@@ -535,4 +535,215 @@ class Test_Cashback_Multicurrency extends WP_UnitTestCase {
 			$this->assertEqualsWithDelta( 100.0, $this->ledger( $user ), 0.01, "$currency second cancel" );
 		}
 	}
+
+	/**
+	 * What a concurrent request does while this one waits for the order lock: it has
+	 * credited the wallet and saved its marker. Raw SQL, so this request's caches keep
+	 * the copy they loaded before the wait. Fires once, on the first lock wait.
+	 *
+	 * @param int    $order_id Order id.
+	 * @param string $key      Marker meta key.
+	 * @param mixed  $value    Marker value.
+	 */
+	private function other_request_saves_marker_during_wait( $order_id, $key, $value ) {
+		$done = false;
+		add_filter(
+			'woo_wallet_db_lock_timeout',
+			function ( $timeout ) use ( &$done, $order_id, $key, $value ) {
+				global $wpdb;
+				if ( ! $done ) {
+					$done = true;
+					$hpos = \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled();
+					$wpdb->insert( // phpcs:ignore WordPress.DB
+						$hpos ? $wpdb->prefix . 'wc_orders_meta' : $wpdb->postmeta,
+						array(
+							$hpos ? 'order_id' : 'post_id' => $order_id,
+							'meta_key'                     => $key, // phpcs:ignore WordPress.DB.SlowDBQuery
+							'meta_value'                   => maybe_serialize( $value ), // phpcs:ignore WordPress.DB.SlowDBQuery
+						)
+					);
+				}
+				return $timeout;
+			}
+		);
+	}
+
+	/**
+	 * F1: two paid-status requests for one top-up. The second must see the marker the
+	 * first wrote while it waited, and credit nothing.
+	 */
+	public function test_topup_credit_sees_marker_written_while_waiting_for_lock() {
+		foreach ( array( 'USD', 'KWD', 'INR' ) as $currency ) {
+			$order = $this->make_order( get_wallet_rechargeable_product(), $currency );
+			$user  = $order->get_customer_id();
+			$this->other_request_saves_marker_during_wait( $order->get_id(), '_wc_wallet_purchase_credited', '1' );
+			woo_wallet()->wallet->wallet_credit_purchase( $order->get_id() );
+			remove_all_filters( 'woo_wallet_db_lock_timeout' );
+			$this->assertEqualsWithDelta( 0.0, $this->ledger( $user ), 0.001, "$currency: credited by the other request" );
+
+			// Control: without a concurrent request the same order type is credited.
+			$order = $this->make_order( get_wallet_rechargeable_product(), $currency );
+			woo_wallet()->wallet->wallet_credit_purchase( $order->get_id() );
+			woo_wallet()->wallet->wallet_credit_purchase( $order->get_id() );
+			$this->assertEqualsWithDelta( 100.0, $this->ledger( $order->get_customer_id() ), 0.01, "$currency: control, once" );
+		}
+	}
+
+	/**
+	 * F1, cashback: same race on wallet_cashback().
+	 */
+	public function test_cashback_credit_sees_marker_written_while_waiting_for_lock() {
+		$this->settings( array( 'cashback_rule' => 'product' ) );
+		$product = $this->product( 100, 5 );
+		foreach ( array( 'USD', 'KWD', 'INR' ) as $currency ) {
+			$order = $this->make_order( $product, $currency );
+			$this->other_request_saves_marker_during_wait( $order->get_id(), '_general_cashback_transaction_id', array( 999999 ) );
+			woo_wallet()->wallet->wallet_cashback( $order->get_id() );
+			remove_all_filters( 'woo_wallet_db_lock_timeout' );
+			$this->assertEqualsWithDelta( 0.0, $this->ledger( $order->get_customer_id() ), 0.001, $currency );
+		}
+	}
+
+	/**
+	 * A cashback coupon, created once per code.
+	 *
+	 * @param string $code   Coupon code.
+	 * @param float  $amount Fixed cart amount.
+	 */
+	private function cashback_coupon( $code, $amount ) {
+		$coupon = new WC_Coupon();
+		$coupon->set_code( $code );
+		$coupon->set_discount_type( 'fixed_cart' );
+		$coupon->set_amount( $amount );
+		$coupon->save();
+		update_post_meta( $coupon->get_id(), '_is_coupon_cashback', 'yes' );
+	}
+
+	/**
+	 * F2: Recalculate on an unchanged order with 5 USD general and 10 USD coupon cashback
+	 * moves nothing, and never grants a coupon cashback the credit path withheld.
+	 */
+	public function test_recalculate_keeps_coupon_cashback() {
+		require_once WOO_WALLET_ABSPATH . 'includes/class-woo-wallet-admin.php';
+		$this->settings( array( 'cashback_rule' => 'product' ) );
+		$this->cashback_coupon( 'f2cashback', 10 );
+		$product = $this->product( 100, 5 );
+		foreach ( array( 'USD' => 10.0, 'KWD' => 3.058, 'INR' => 830.0 ) as $currency => $ten_usd ) {
+			foreach ( array( 15.0, 5.0 ) as $expected ) { // 5.0: coupon cashback withheld by the filter.
+				$order = $this->make_order( $product, $currency );
+				$user  = $order->get_customer_id();
+				$item  = new WC_Order_Item_Coupon();
+				$item->set_code( 'f2cashback' );
+				$item->set_discount( $ten_usd );
+				$order->add_item( $item );
+				$order->save();
+				if ( 5.0 === $expected ) {
+					add_filter( 'process_woo_wallet_coupon_cashback', '__return_false' );
+				}
+				$order->update_status( 'completed' );
+				remove_filter( 'process_woo_wallet_coupon_cashback', '__return_false' );
+				$this->assertEqualsWithDelta( $expected, $this->ledger( $user ), 0.01, "$currency credited" );
+				for ( $i = 1; $i <= 2; $i++ ) {
+					Woo_Wallet_Admin::instance()->recalculate_order_cashback( wc_get_order( $order->get_id() ) );
+					$this->assertEqualsWithDelta( $expected, $this->ledger( $user ), 0.01, "$currency recalculate $i" );
+				}
+			}
+		}
+	}
+
+	/**
+	 * F9: 417.30 INR is stored as 5.03 USD and reads back as 417.49 INR. The 0.19 INR
+	 * residue is under one ledger unit: Recalculate writes no 0.00 row for it.
+	 */
+	public function test_recalculate_below_one_ledger_unit_writes_no_row() {
+		global $wpdb;
+		require_once WOO_WALLET_ABSPATH . 'includes/class-woo-wallet-admin.php';
+		$this->settings( array( 'cashback_rule' => 'product', 'cashback_amount' => 5 ) );
+		$order = $this->make_order( $this->product(), 'INR' );
+		foreach ( $order->get_items() as $item ) {
+			$item->set_subtotal( 8346 );
+			$item->set_total( 8346 );
+			$item->save();
+		}
+		$order = wc_get_order( $order->get_id() );
+		$order->set_total( 8346 );
+		$order->save();
+		$order->update_status( 'completed' );
+		$user = $order->get_customer_id();
+		$this->assertEqualsWithDelta( 5.03, $this->ledger( $user ), 0.001 );
+		$this->assertGreaterThan( 0.001, abs( 417.30 - get_total_order_cashback_amount( $order->get_id() ) ), 'There is a residue to ignore.' );
+
+		Woo_Wallet_Admin::instance()->recalculate_order_cashback( wc_get_order( $order->get_id() ) );
+
+		$this->assertSame( 1, (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->base_prefix}woo_wallet_transactions WHERE user_id=%d", $user ) ) ); // phpcs:ignore WordPress.DB
+	}
+
+	/**
+	 * F3: a block checkout retried after a failed payment reuses the order and keeps our
+	 * coupon-cashback line. The hook replaces it: one line, the total stays 100.
+	 */
+	public function test_store_api_retry_keeps_one_coupon_cashback_fee() {
+		$this->settings( array( 'cashback_rule' => 'product' ) );
+		if ( is_null( WC()->cart ) ) {
+			WC()->initialize_cart();
+		}
+		$this->cashback_coupon( 'f3cashback', 10 );
+		$product = $this->product( 100 );
+		foreach ( array( 'USD', 'KWD', 'INR' ) as $currency ) {
+			self::$active = $currency;
+			$user         = self::factory()->user->create( array( 'role' => 'customer' ) );
+			wp_set_current_user( $user );
+			WC()->cart->empty_cart();
+			WC()->cart->add_to_cart( $product->get_id(), 1 );
+			WC()->cart->apply_coupon( 'f3cashback' );
+			WC()->cart->calculate_totals();
+			$order = $this->make_order( $product, $currency, $user );
+			foreach ( $order->get_items() as $item ) {
+				$item->set_subtotal( 100 );
+				$item->set_total( 90 );
+				$item->save();
+			}
+			$other = new WC_Order_Item_Fee(); // Another plugin's fee must survive.
+			$other->set_name( 'Handling' );
+			$other->set_total( 7 );
+			$order = wc_get_order( $order->get_id() );
+			$order->add_item( $other );
+			$order->save();
+			for ( $attempt = 1; $attempt <= 2; $attempt++ ) {
+				do_action( 'woocommerce_store_api_checkout_order_processed', wc_get_order( $order->get_id() ) );
+				$fresh = wc_get_order( $order->get_id() );
+				$this->assertCount( 2, $fresh->get_fees(), "$currency attempt $attempt" );
+				$this->assertEqualsWithDelta( 107.0, (float) $fresh->get_total(), 0.001, "$currency attempt $attempt" );
+			}
+		}
+		WC()->cart->remove_coupons();
+	}
+
+	/**
+	 * F10: `order-pay` in the classic checkout URL is customer input. It must not switch
+	 * off the cart snapshot.
+	 */
+	public function test_classic_checkout_ignores_order_pay_query_var() {
+		$this->settings( array( 'cashback_rule' => 'product' ) );
+		if ( is_null( WC()->cart ) ) {
+			WC()->initialize_cart();
+		}
+		$product = $this->product( 100, 5 );
+		foreach ( array( 'USD' => 5.0, 'KWD' => 1.529, 'INR' => 415.0 ) as $currency => $expected ) {
+			self::$active = $currency;
+			$user         = self::factory()->user->create( array( 'role' => 'customer' ) );
+			wp_set_current_user( $user );
+			WC()->cart->empty_cart();
+			WC()->cart->add_to_cart( $product->get_id(), 1 );
+			WC()->cart->calculate_totals();
+			$order = $this->make_order( $product, $currency, $user );
+			set_query_var( 'order-pay', 1 );
+			try {
+				do_action( 'woocommerce_checkout_order_processed', $order->get_id(), array(), $order );
+			} finally {
+				set_query_var( 'order-pay', '' );
+			}
+			$this->assertEqualsWithDelta( $expected, (float) wc_get_order( $order->get_id() )->get_meta( '_wallet_cashback' ), 0.0001, $currency );
+		}
+	}
 }

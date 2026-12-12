@@ -1391,6 +1391,12 @@ if ( ! class_exists( 'Woo_Wallet_Admin' ) ) {
 
 			// Recompute expected cashback from the live order.
 			$new_cashback = (float) woo_wallet()->cashback->calculate_cashback( false, $order->get_id(), true );
+			// The existing total below includes credited coupon cashback, so the target must too,
+			// or recalculating takes it back (1.7.6). Only if it was credited: this action never
+			// grants a coupon cashback the credit path withheld.
+			if ( $order->get_meta( '_coupon_cashback_transaction_id' ) ) {
+				$new_cashback += woo_wallet()->wallet->get_order_coupon_cashback_amount( $order );
+			}
 
 			// Sum the existing credited rows via the array-aware reader.
 			$existing_cashback = (float) get_total_order_cashback_amount( $order->get_id() );

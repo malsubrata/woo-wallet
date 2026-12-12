@@ -813,10 +813,12 @@ JS;
 			// order that cart just created. The Store API order-pay route fires this hook for an
 			// EXISTING order while an unrelated cart is loaded: no snapshot, no fee item; credit time
 			// recomputes the cashback from the order itself (1.7.6). Both signals: the route is
-			// recorded by remember_store_api_pay_order(), the query var is set by newer WooCommerce.
+			// recorded by remember_store_api_pay_order(), the query var is set by newer WooCommerce
+			// and only believed inside the Store API hook (on classic checkout it is customer input).
 			// ponytail: no has_cart_hash() check — the Store API hashes the cart total before
 			// payment-method fees settle, so it would also skip legitimate block checkouts.
-			if ( $this->store_api_pay_order_id || absint( get_query_var( 'order-pay' ) ) || ! WC()->cart ) {
+			$is_order_pay = $this->store_api_pay_order_id || ( doing_action( 'woocommerce_store_api_checkout_order_processed' ) && absint( get_query_var( 'order-pay' ) ) );
+			if ( $is_order_pay || ! WC()->cart ) {
 				return;
 			}
 			$cashback_amount = woo_wallet()->cashback->calculate_cashback();
@@ -851,6 +853,13 @@ JS;
 				} else {
 					// New path: attach a non-discount fee item so the total reflects the
 					// cashback amount without rewriting discount_total / order total fields.
+					// A retried block checkout reuses the order and keeps this line (it is not a
+					// cart fee, so WooCommerce sees no fee change): replace it, never add a second.
+					foreach ( $order->get_fees() as $item_id => $item ) {
+						if ( $item->get_meta( '_wc_wallet_cashback_fee' ) ) {
+							$order->remove_item( $item_id );
+						}
+					}
 					$fee = new WC_Order_Item_Fee();
 					$fee->set_name( __( 'Wallet Cashback (coupon)', 'woo-wallet' ) );
 					$fee->set_amount( $_coupon_cashback_amount );

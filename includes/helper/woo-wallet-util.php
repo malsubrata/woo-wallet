@@ -327,6 +327,9 @@ if ( ! function_exists( 'get_woowallet_cart_total' ) ) {
 			);
 
 			$cart_total = wc()->cart->get_subtotal( 'edit' ) + $tax_total + wc()->cart->get_shipping_total( 'edit' ) - wc()->cart->get_discount_total() + get_woowallet_coupon_cashback_amount() + get_woo_wallet_cart_fee_total();
+			// Rounded like WC_Cart's own total: with "Round tax at subtotal level" the subtotal is
+			// unrounded (10.0044628 for a 10.00 cart), and callers compare this with a balance (1.7.6).
+			$cart_total = round( $cart_total, wc_get_price_decimals() );
 		}
 		return apply_filters( 'woowallet_cart_total', $cart_total );
 	}

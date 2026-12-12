@@ -308,4 +308,18 @@ class Test_Partial_Payment_Cart_Total extends WP_UnitTestCase {
 		$this->assertArrayNotHasKey( '_via_wallet_partial_payment', WC()->cart->get_fees() );
 		$this->assertEqualsWithDelta( 10.00, (float) WC()->cart->get_total( 'edit' ), 0.001, 'Nothing may be left for another gateway.' );
 	}
+
+	/**
+	 * F7: same with "Round tax at subtotal level", where WooCommerce keeps the subtotal
+	 * unrounded (8.2644628 + 1.74 = 10.0044628 for a 10.00 cart).
+	 */
+	public function test_balance_equal_to_total_round_at_subtotal_inclusive() {
+		update_option( 'woocommerce_tax_round_at_subtotal', 'yes' );
+		try {
+			$this->test_balance_equal_to_total_pays_in_full();
+			$this->assertSame( 10.0, (float) get_woowallet_cart_total() );
+		} finally {
+			update_option( 'woocommerce_tax_round_at_subtotal', 'no' );
+		}
+	}
 }

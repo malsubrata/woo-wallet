@@ -246,4 +246,33 @@ class Test_Partial_Payment_Refund_Button extends WP_Ajax_UnitTestCase {
 		$this->assertTrue( $response['success'] );
 		$this->assertEquals( 200.0, $this->balance() );
 	}
+
+	/**
+	 * F8: a paid order in a custom status the store never registered as paid ("shipped").
+	 * Refunding its wallet share is the merchant's decision: not held when it completes.
+	 */
+	public function test_refund_in_custom_paid_status_is_not_held() {
+		$statuses = function ( $list ) {
+			return $list + array( 'wc-shipped' => 'Shipped' );
+		};
+		add_filter( 'wc_order_statuses', $statuses );
+		// Else admin_init takes a shop with only a custom-status order for a new one and switches order storage.
+		update_option( 'woocommerce_newly_installed', 'no' );
+		try {
+			$order = $this->make_debited_order();
+			$order->update_status( 'processing' );
+			$order->update_status( 'shipped' );
+			$this->assertSame( 'shipped', wc_get_order( $order->get_id() )->get_status() );
+			$_POST['order_id'] = $order->get_id();
+			$_POST['security'] = wp_create_nonce( 'order-item' );
+			$this->dispatch();
+			$this->assertEquals( 200.0, $this->balance() );
+
+			wc_get_order( $order->get_id() )->update_status( 'completed' );
+
+			$this->assertSame( 'completed', WOO_Wallet_Helper::get_order_for_update( $order->get_id() )->get_status() );
+		} finally {
+			remove_filter( 'wc_order_statuses', $statuses );
+		}
+	}
 }

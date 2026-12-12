@@ -839,8 +839,10 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			}
 
 			try {
-				// Re-fetch the order inside the lock so we observe any meta the prior holder wrote.
-				$order = wc_get_order( $order_id );
+				// Re-read the order inside the lock so we observe any meta the prior holder wrote.
+				// Not wc_get_order(): it returns the copy cached before the wait, without the
+				// marker, and the top-up would be credited twice (1.7.6).
+				$order = WOO_Wallet_Helper::get_order_for_update( $order_id );
 				if ( ! $order || $order->get_meta( '_wc_wallet_purchase_credited' ) ) {
 					return;
 				}
@@ -1166,17 +1168,17 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			}
 
 			try {
-				// Re-fetch the order inside the lock so we observe meta written
-				// by any prior lock holder (e.g. an earlier concurrent delivery).
-				$order = wc_get_order( $order_id );
+				// Re-read the order inside the lock so we observe meta written by any prior
+				// lock holder (e.g. an earlier concurrent delivery). Not wc_get_order(): it
+				// returns the copy cached before the wait (1.7.6).
+				$order = WOO_Wallet_Helper::get_order_for_update( $order_id );
 				if ( ! $order ) {
 					return;
 				}
 				// Wallet share not paid (the 1.7.6 review hold): no cashback until it is paid or
 				// an admin releases it. Only the hold: another plugin moving the order on (an
 				// auto-complete) must not cost the customer the cashback.
-				$fresh = WOO_Wallet_Helper::get_order_for_update( $order_id );
-				if ( $fresh && '' !== $this->get_partial_payment_review_state( $fresh ) ) {
+				if ( '' !== $this->get_partial_payment_review_state( $order ) ) {
 					return;
 				}
 
@@ -1233,21 +1235,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				$has_coupon          = ! empty( $existing_coupon_ids );
 
 				/* Coupon Cashback — recompute from live order coupons at credit time (R7) */
-				$legacy_mutation = woo_wallet()->settings_api->get_option( 'woo_wallet_legacy_coupon_cashback_total_mutation', '_wallet_settings_credit', 'no' );
-				if ( 'yes' === $legacy_mutation ) {
-					// Legacy path: trust the checkout-frozen meta value.
-					$coupon_cashback_amount = $order->get_meta( '_coupon_cashback_amount' );
-				} else {
-					// R7 path: recompute from the live order's coupons so order edits are reflected.
-					$coupon_cashback_amount = $this->compute_order_coupon_cashback( $order );
-					// Fall back to the stored meta for historical orders that pre-date live recompute.
-					if ( ! $coupon_cashback_amount && $order->get_meta( '_coupon_cashback_amount' ) ) {
-						$coupon_cashback_amount = (float) $order->get_meta( '_coupon_cashback_amount' );
-					}
-				}
-
-				if ( apply_filters( 'process_woo_wallet_coupon_cashback', ! $has_coupon && $order->get_customer_id(), $order ) && $coupon_cashback_amount ) {
-					$coupon_cashback_amount = apply_filters( 'woo_wallet_coupon_cashback_amount', $coupon_cashback_amount, $order );
+				if ( apply_filters( 'process_woo_wallet_coupon_cashback', ! $has_coupon && $order->get_customer_id(), $order ) ) {
+					$coupon_cashback_amount = $this->get_order_coupon_cashback_amount( $order );
 					if ( $coupon_cashback_amount ) {
 						$transaction_id = $this->credit(
 							$order->get_customer_id(),
@@ -1275,6 +1264,29 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			} finally {
 				$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
 			}
+		}
+
+		/**
+		 * Coupon cashback an order is due, in the order currency.
+		 *
+		 * Used by the credit (wallet_cashback()) and by "Recalculate order cashback", so both
+		 * work from the same amount.
+		 *
+		 * @param WC_Order $order The order.
+		 * @return float
+		 * @since 1.7.6
+		 */
+		public function get_order_coupon_cashback_amount( $order ): float {
+			if ( 'yes' === woo_wallet()->settings_api->get_option( 'woo_wallet_legacy_coupon_cashback_total_mutation', '_wallet_settings_credit', 'no' ) ) {
+				// Legacy path: trust the checkout-frozen meta value.
+				$amount = (float) $order->get_meta( '_coupon_cashback_amount' );
+			} else {
+				// R7 path: recompute from the live order's coupons so order edits are reflected;
+				// the stored meta covers historical orders that pre-date live recompute.
+				$amount = $this->compute_order_coupon_cashback( $order );
+				$amount = $amount ? $amount : (float) $order->get_meta( '_coupon_cashback_amount' );
+			}
+			return $amount ? (float) apply_filters( 'woo_wallet_coupon_cashback_amount', $amount, $order ) : 0.0;
 		}
 
 		/**
@@ -1860,7 +1872,9 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 */
 		public function mark_partial_payment_refunded( $order ): void {
 			$order->update_meta_data( '_woo_wallet_partial_payment_refunded', true );
-			if ( ! $order->has_status( wc_get_is_paid_statuses() ) ) {
+			// Named, not "outside wc_get_is_paid_statuses()": a paid order may sit in a custom
+			// status ("shipped") that the store never registered as paid.
+			if ( $order->has_status( array( 'checkout-draft', 'pending', 'on-hold', 'failed', 'cancelled', 'refunded' ) ) ) {
 				$order->update_meta_data( '_woo_wallet_partial_payment_refunded_unpaid', true );
 			}
 		}
@@ -2658,6 +2672,10 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					}
 				}
 				$amount = abs( $delta );
+				$ledger = $this->to_ledger_amount( $amount, $order->get_currency( 'edit' ) );
+				if ( $ledger['priceable'] && $ledger['amount'] <= 0 ) {
+					return false; // Under one ledger unit (FX rounding residue): no 0.00 row (1.7.6).
+				}
 				$note   = $reason
 					/* translators: 1: order number, 2: reason */
 					? sprintf( __( 'Cashback adjustment for order #%1$s (%2$s)', 'woo-wallet' ), $order->get_order_number(), $reason )
