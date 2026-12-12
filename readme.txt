@@ -152,11 +152,22 @@ Nothing is sent unless the administrator ticks the consent box (unticked by defa
 == Changelog ==
 
 = v1.7.6 (Unreleased) =
-* Tweak - Development in progress.
+* Security - Orders part-paid from the wallet are checked against what the wallet actually paid before they are completed. Props to Joost Grunwald for responsible disclosure.
+* Security - Fixed cashback, the maximum cashback and the minimum cart amount follow your store-currency settings on multi-currency stores. Props to kta1kri (https://github.com/kta1kri) for responsible disclosure.
+* Security - Hardened how cashback is worked out when an order is paid.
+* Fix - Orders paid without their wallet amount, such as when it was refunded before payment, go on hold for review. To accept one, change its status by hand.
+* Fix - When the wallet balance equals the order total, the wallet pays in full instead of leaving 0.01 to pay.
+* Fix - Top-ups and cashback are credited only once when two payment confirmations for an order arrive at the same moment.
+* Fix - Retrying a failed payment in the block checkout no longer adds the coupon cashback amount to the order total again.
+* Fix - "Recalculate order cashback" keeps coupon cashback and no longer adjusts the wallet again when run twice, and later cancellations take back only the cashback the customer kept.
+* Fix - The {order_id} placeholder is filled in for wallet payments, refunds and cashback adjustments. Existing transactions are not changed.
+* Tweak - Orders whose cashback was recalculated before this update may be adjusted again if you recalculate them. Check the order's wallet transactions first.
+* Tweak - Removed the ended Black Friday offer from the admin screens.
+* Tweak - Developers: woo_wallet_total_order_cashback_amount now includes recalculation adjustments, and woo_wallet_partial_payment_refunded can fire in more cases.
 
 [See changelog for all versions](https://raw.githubusercontent.com/malsubrata/woo-wallet/master/changelog.txt).
 
 == Upgrade Notice ==
 
 = 1.7.6 =
-Development in progress.
+Security: fixes cashback amounts on multi-currency stores and orders part-paid from the wallet. Orders paid without their wallet amount now go on hold for review; change the status by hand to accept them.
