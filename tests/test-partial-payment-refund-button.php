@@ -193,4 +193,22 @@ class Test_Partial_Payment_Refund_Button extends WP_Ajax_UnitTestCase {
 
 		$this->assertEquals( 160.0, $this->balance() ); // 100 + 80 * 75/100.
 	}
+
+	/**
+	 * Button after the wallet fee line was zeroed: returns the real debit, not 0 (1.7.6).
+	 */
+	public function test_returns_debited_amount_when_fee_line_zeroed() {
+		$order = $this->make_debited_order(); // balance 100.
+		foreach ( $order->get_items( 'fee' ) as $item ) {
+			$item->set_total( 0 );
+			$item->save();
+		}
+		$_POST['order_id'] = $order->get_id();
+		$_POST['security'] = wp_create_nonce( 'order-item' );
+
+		$response = $this->dispatch();
+
+		$this->assertTrue( $response['success'] );
+		$this->assertEquals( 200.0, $this->balance() );
+	}
 }

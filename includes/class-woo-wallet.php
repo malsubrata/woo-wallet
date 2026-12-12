@@ -201,6 +201,14 @@ final class Woo_Wallet {
 		foreach ( apply_filters( 'wallet_debit_partial_payment_status', array( 'processing', 'completed' ) ) as $status ) {
 			add_action( 'woocommerce_order_status_' . $status, array( $this->wallet, 'maybe_debit_partial_payment_on_status' ) );
 		}
+		// Hold a paid order whose wallet fee was not debited in full. The status filters keep it
+		// out of processing for payment_complete() and COD; the status hook is the fallback for
+		// other gateways, after the debit above (10) and before cashback (12).
+		add_filter( 'woocommerce_payment_complete_order_status', array( $this->wallet, 'hold_underpaid_partial_payment_status' ), 20, 3 );
+		add_filter( 'woocommerce_cod_process_payment_order_status', array( $this->wallet, 'hold_underpaid_partial_payment_status' ), 20, 2 );
+		foreach ( array( 'processing', 'completed' ) as $status ) {
+			add_action( 'woocommerce_order_status_' . $status, array( $this->wallet, 'verify_partial_payment_on_paid_status' ), 11, 3 );
+		}
 
 		foreach ( WOO_Wallet_Helper::get_cashback_order_statuses() as $status ) {
 			add_action( 'woocommerce_order_status_' . $status, array( $this->wallet, 'wallet_cashback' ), 12 );

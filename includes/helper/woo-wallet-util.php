@@ -1576,7 +1576,8 @@ if ( ! function_exists( 'get_total_order_cashback_amount' ) ) {
 
 			// Coerce to array — supports both the legacy scalar (pre-1.6.1) and
 			// the new array-of-ids format introduced in 1.6.1 (R1).
-			foreach ( array( '_general_cashback_transaction_id', '_coupon_cashback_transaction_id' ) as $meta_key ) {
+			// Adjustment rows (Recalculate) count too, signed by type: a debit adjustment lowers the total (1.7.6).
+			foreach ( array( '_general_cashback_transaction_id', '_coupon_cashback_transaction_id', '_cashback_adjustment_transaction_id' ) as $meta_key ) {
 				$val = $order->get_meta( $meta_key, true );
 				if ( is_array( $val ) ) {
 					foreach ( $val as $id ) {
@@ -1618,7 +1619,8 @@ if ( ! function_exists( 'get_total_order_cashback_amount' ) ) {
 				$manager        = class_exists( 'Woo_Wallet_Currency_Manager' ) ? Woo_Wallet_Currency_Manager::instance() : null;
 				foreach ( $rows as $row ) {
 					$row_currency           = isset( $row->currency ) && '' !== $row->currency ? strtoupper( $row->currency ) : $order_currency;
-					$total_cashback_amount += $manager ? (float) $manager->convert( $row->amount, $row_currency, $order_currency ) : (float) $row->amount;
+					$sign                   = isset( $row->type ) && 'debit' === $row->type ? -1 : 1;
+					$total_cashback_amount += $sign * ( $manager ? (float) $manager->convert( $row->amount, $row_currency, $order_currency ) : (float) $row->amount );
 				}
 			}
 		}

@@ -314,8 +314,9 @@ if ( ! class_exists( 'Woo_Wallet_Multicurrency_Integration' ) ) {
 
 			$cashback_amount      = 0;
 			$min_cart_existence   = woo_wallet()->settings_api->get_option( 'min_cart_amount', '_wallet_settings_credit', 10 );
-			$min_cart_threshold   = woo_wallet()->settings_api->get_option( 'min_cart_amount', '_wallet_settings_credit', 0 );
-			$cart_subtotal_active = $manager->convert( WC()->cart->get_subtotal( 'edit' ), $base, $active );
+			// The cart is already in the active currency; the threshold is stored in base (1.7.6).
+			$min_cart_threshold   = $manager->convert( floatval( woo_wallet()->settings_api->get_option( 'min_cart_amount', '_wallet_settings_credit', 0 ) ), $base, $active );
+			$cart_subtotal_active = (float) WC()->cart->get_subtotal( 'edit' );
 
 			if ( 0 != $min_cart_existence && $cart_subtotal_active >= $min_cart_threshold ) { // phpcs:ignore Universal.Operators.StrictComparisons.LooseNotEqual
 				if ( 'percent' === $global_cashbak_type ) {
@@ -349,9 +350,8 @@ if ( ! class_exists( 'Woo_Wallet_Multicurrency_Integration' ) ) {
 		public function filter_order_cashback_amount( $cashback_amount, $order_id ) {
 			$cashback_rule = woo_wallet()->settings_api->get_option( 'cashback_rule', '_wallet_settings_credit', 'cart' );
 			if ( 'cart' !== $cashback_rule ) {
-				// Per-product / per-category rules compute per-line amounts that are
-				// not directly comparable to a currency-converted threshold, so the
-				// post-loop cap is handled in calculate_cashback_form_order() for now.
+				// Per-product / per-category rules are computed in the order currency by
+				// Woo_Wallet_Cashback, which converts their fixed amounts and cap (1.7.6).
 				return $cashback_amount;
 			}
 

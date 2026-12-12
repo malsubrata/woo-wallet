@@ -812,6 +812,8 @@ JS;
 			$cashback_amount = woo_wallet()->cashback->calculate_cashback();
 			if ( $cashback_amount && ! is_wallet_rechargeable_order( wc_get_order( $order->get_id() ) ) && is_user_logged_in() ) {
 				WOO_Wallet_Helper::update_order_meta_data( $order->get_id(), '_wallet_cashback', $cashback_amount );
+				// The currency it was computed in: credited as is only if that is the order's (1.7.6).
+				WOO_Wallet_Helper::update_order_meta_data( $order->get_id(), '_wallet_cashback_currency', Woo_Wallet_Cashback::get_cart_cashback_currency() );
 			}
 			$_coupon_cashback_amount = 0;
 			foreach ( WC()->cart->get_coupons() as $code => $coupon ) {

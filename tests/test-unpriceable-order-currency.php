@@ -182,6 +182,7 @@ class Test_Unpriceable_Order_Currency extends WP_Ajax_UnitTestCase {
 
 		$cashback = $this->order( 'JPY' );
 		$cashback->update_meta_data( '_wallet_cashback', 100 );
+		$cashback->update_meta_data( '_wallet_cashback_currency', 'JPY' ); // A 1.7.6 checkout snapshot.
 		$cashback->save();
 		update_option( '_wallet_settings_credit', array( 'is_enable_cashback_reward_program' => 'on' ) );
 		$this->assertEquals( 100, woo_wallet()->cashback->calculate_cashback( false, $cashback->get_id() ), 'Cashback is due on this order.' );
@@ -374,6 +375,7 @@ class Test_Unpriceable_Order_Currency extends WP_Ajax_UnitTestCase {
 
 		$cashback = $this->order( 'EUR' );
 		$cashback->update_meta_data( '_wallet_cashback', 5 );
+		$cashback->update_meta_data( '_wallet_cashback_currency', 'EUR' ); // A 1.7.6 checkout snapshot.
 		$cashback->save();
 		update_option( '_wallet_settings_credit', array( 'is_enable_cashback_reward_program' => 'on' ) );
 		woo_wallet()->wallet->wallet_cashback( $cashback->get_id() );

@@ -178,6 +178,7 @@ if ( class_exists( 'WC_Payment_Gateway' ) ) {
 					array(
 						'category' => 'purchase',
 						'currency' => $order->get_currency(),
+						'order_id' => $order->get_order_number(),
 					)
 				);
 				if ( $wallet_response ) {
