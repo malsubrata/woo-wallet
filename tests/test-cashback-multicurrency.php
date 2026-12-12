@@ -333,6 +333,71 @@ class Test_Cashback_Multicurrency extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Paying an existing order through the Store API order-pay route fires
+	 * woocommerce_store_api_checkout_order_processed with an unrelated session cart
+	 * loaded. The cart (50 USD product cashback + a cashback coupon) must not become
+	 * the order's snapshot: the order (5 USD cashback) credits 5 USD. Checked for both
+	 * signals — the route recorded by remember_store_api_pay_order() and the
+	 * order-pay query var — in the base, a stronger and a weaker currency.
+	 */
+	public function test_store_api_order_pay_does_not_snapshot_the_cart() {
+		$this->settings( array( 'cashback_rule' => 'product' ) );
+		if ( is_null( WC()->cart ) ) {
+			WC()->initialize_cart();
+		}
+		$coupon = new WC_Coupon();
+		$coupon->set_code( 'b2cashback' );
+		$coupon->set_discount_type( 'fixed_cart' );
+		$coupon->set_amount( 10 );
+		$coupon->save();
+		update_post_meta( $coupon->get_id(), '_is_coupon_cashback', 'yes' );
+		$cheap     = $this->product( 100, 5 );
+		$expensive = $this->product( 100, 50 );
+		$frontend  = Woo_Wallet_Frontend::instance();
+		$route     = ( new ReflectionClass( 'Automattic\WooCommerce\StoreApi\Routes\V1\CheckoutOrder' ) )->newInstanceWithoutConstructor();
+
+		foreach ( array( 'route', 'query_var' ) as $signal ) {
+			foreach ( array( 'USD', 'KWD', 'INR' ) as $currency ) {
+				$user = self::factory()->user->create( array( 'role' => 'customer' ) );
+				wp_set_current_user( $user );
+				self::$active = $currency;
+				$order        = $this->make_order( $cheap, $currency, $user );
+				$fees_before  = count( $order->get_fees() );
+				WC()->cart->empty_cart();
+				WC()->cart->add_to_cart( $expensive->get_id(), 1 );
+				WC()->cart->apply_coupon( 'b2cashback' );
+				WC()->cart->calculate_totals();
+				$this->assertGreaterThan( 0, (float) woo_wallet()->cashback->calculate_cashback(), 'The cart offers cashback' );
+
+				$request = new WP_REST_Request( 'POST', '/wc/store/v1/checkout/' . $order->get_id() );
+				$request->set_url_params( array( 'id' => $order->get_id() ) );
+				if ( 'route' === $signal ) {
+					$frontend->remember_store_api_pay_order( null, array( 'callback' => array( $route, 'get_response' ) ), $request );
+				} else {
+					set_query_var( 'order-pay', $order->get_id() );
+				}
+				try {
+					do_action( 'woocommerce_store_api_checkout_order_processed', wc_get_order( $order->get_id() ) );
+				} finally {
+					$frontend->remember_store_api_pay_order( null, array( 'callback' => 'strlen' ), $request ); // Resets the recorded route.
+					set_query_var( 'order-pay', '' );
+				}
+
+				$fresh = wc_get_order( $order->get_id() );
+				$label = "$signal $currency";
+				$this->assertSame( '', $fresh->get_meta( '_wallet_cashback' ), "$label: no cart snapshot" );
+				$this->assertSame( '', $fresh->get_meta( '_wallet_cashback_currency' ), "$label: no stamp" );
+				$this->assertSame( '', $fresh->get_meta( '_coupon_cashback_amount' ), "$label: no coupon snapshot" );
+				$this->assertCount( $fees_before, $fresh->get_fees(), "$label: no fee item added" );
+
+				$fresh->update_status( 'completed' );
+				$this->assertEqualsWithDelta( 5.0, $this->ledger( $user ), 0.01, "$label: the order's cashback" );
+			}
+		}
+		WC()->cart->remove_coupons();
+	}
+
+	/**
 	 * An order credited the 1.7.5 amount (5 KWD = 16.35 USD, or 5 INR = 0.06 USD).
 	 * Recalculate corrects it to 5 USD once; clicking again changes nothing; a later
 	 * cancel claws back the 5 USD the customer actually kept, not the original row.

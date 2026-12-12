@@ -809,6 +809,16 @@ JS;
 			if ( ! $order ) {
 				return;
 			}
+			// The snapshot below is computed from the session cart, so it may only be taken for the
+			// order that cart just created. The Store API order-pay route fires this hook for an
+			// EXISTING order while an unrelated cart is loaded: no snapshot, no fee item; credit time
+			// recomputes the cashback from the order itself (1.7.6). Both signals: the route is
+			// recorded by remember_store_api_pay_order(), the query var is set by newer WooCommerce.
+			// ponytail: no has_cart_hash() check — the Store API hashes the cart total before
+			// payment-method fees settle, so it would also skip legitimate block checkouts.
+			if ( $this->store_api_pay_order_id || absint( get_query_var( 'order-pay' ) ) || ! WC()->cart ) {
+				return;
+			}
 			$cashback_amount = woo_wallet()->cashback->calculate_cashback();
 			if ( $cashback_amount && ! is_wallet_rechargeable_order( wc_get_order( $order->get_id() ) ) && is_user_logged_in() ) {
 				WOO_Wallet_Helper::update_order_meta_data( $order->get_id(), '_wallet_cashback', $cashback_amount );
