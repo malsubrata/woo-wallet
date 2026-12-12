@@ -158,6 +158,7 @@ Nothing is sent unless the administrator ticks the consent box (unticked by defa
 * Fix - Orders paid without their wallet amount, such as when it was refunded before payment, go on hold for review. To accept one, change its status by hand.
 * Fix - When the wallet balance equals the order total, the wallet pays in full instead of leaving 0.01 to pay.
 * Fix - Top-ups, cashback and wallet payments can no longer be recorded twice for the same order.
+* Fix - Improved how the wallet payment method confirms that an order has been paid.
 * Fix - Retrying a failed payment in the block checkout no longer adds the coupon cashback amount to the order total again.
 * Fix - "Recalculate order cashback" keeps coupon cashback and no longer adjusts the wallet again when run twice, and later cancellations take back only the cashback the customer kept.
 * Fix - The {order_id} placeholder is filled in for wallet payments, refunds and cashback adjustments. Existing transactions are not changed.
