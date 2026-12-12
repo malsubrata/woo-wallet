@@ -164,7 +164,7 @@ if ( class_exists( 'WC_Payment_Gateway' ) ) {
 		 *
 		 * Serialized per order: WooCommerce does not lock the order-pay page, so a double
 		 * submit runs this twice at once. The second call waits, re-reads the order, sees
-		 * the transaction id the first one saved and debits nothing (1.7.6).
+		 * the debit the first one saved and takes nothing (1.7.6).
 		 *
 		 * @param int $order_id order_id.
 		 * @throws Exception WooCommerce expeptions.
@@ -184,7 +184,7 @@ if ( class_exists( 'WC_Payment_Gateway' ) ) {
 			}
 			try {
 				$order = WOO_Wallet_Helper::get_order_for_update( $order_id );
-				if ( ! $order || 'wallet' !== $order->get_payment_method( 'edit' ) || $order->get_transaction_id( 'edit' ) || ! $order->has_status( apply_filters( 'woocommerce_valid_order_statuses_for_payment_complete', array( 'on-hold', 'pending', 'failed', 'cancelled' ), $order ) ) ) {
+				if ( ! $order || 'wallet' !== $order->get_payment_method( 'edit' ) || woo_wallet()->wallet->is_order_debited( $order ) || ! $order->has_status( apply_filters( 'woocommerce_valid_order_statuses_for_payment_complete', array( 'on-hold', 'pending', 'failed', 'cancelled' ), $order ) ) ) {
 					return;
 				}
 				$wallet_response = woo_wallet()->wallet->debit(
@@ -201,6 +201,7 @@ if ( class_exists( 'WC_Payment_Gateway' ) ) {
 					// Saved before the action: a listener that throws must not lose the proof of payment.
 					$order->set_transaction_id( $wallet_response );
 					$order->save();
+					update_wallet_transaction_meta( $wallet_response, '_order_payment_order_id', $order->get_id(), $order->get_customer_id( 'edit' ) );
 				} elseif ( ! woo_wallet()->wallet->accepts_currency( $order->get_currency( 'edit' ) ) ) {
 					$order->add_order_note( Woo_Wallet_Wallet::unpriceable_currency_message( $order->get_currency( 'edit' ) ) );
 					throw new Exception( esc_html__( 'Wallet payment is not available in this currency. Please choose another currency or payment method.', 'woo-wallet' ) );

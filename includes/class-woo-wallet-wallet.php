@@ -348,7 +348,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 * @return bool
 		 */
 		private function is_wallet_paid_order( $order ): bool {
-			return 'wallet' === $order->get_payment_method( 'edit' ) && is_numeric( $order->get_transaction_id( 'edit' ) );
+			return 'wallet' === $order->get_payment_method( 'edit' ) && ctype_digit( (string) $order->get_transaction_id( 'edit' ) );
 		}
 
 		/**
@@ -370,6 +370,26 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				return null;
 			}
 			return $row;
+		}
+
+		/**
+		 * Has the wallet already been charged for $order?
+		 *
+		 * A transaction id alone is no proof: a failed attempt with another gateway leaves
+		 * its own id on the order. It must be a debit of this customer, made for this order
+		 * (debits from before 1.7.6 are not linked to one and are accepted).
+		 *
+		 * @since 1.7.6
+		 * @param WC_Order $order Order.
+		 * @return bool
+		 */
+		public function is_order_debited( $order ): bool {
+			$row = $this->get_wallet_payment_row( $order );
+			if ( ! $row ) {
+				return false;
+			}
+			$owner = absint( get_wallet_transaction_meta( $row->transaction_id, '_order_payment_order_id', 0 ) );
+			return ! $owner || $owner === $order->get_id();
 		}
 
 		/**

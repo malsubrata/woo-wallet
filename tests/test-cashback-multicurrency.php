@@ -779,7 +779,7 @@ class Test_Cashback_Multicurrency extends WP_UnitTestCase {
 
 	/**
 	 * N1: "Pay for order" submitted twice. The other request paid while this one waited for
-	 * the order lock: this one debits nothing. Alone, the order is debited exactly once.
+	 * the order lock: this one debits nothing. Either way the order is debited exactly once.
 	 */
 	public function test_wallet_gateway_debits_once_when_other_request_paid_while_waiting() {
 		global $wpdb;
@@ -795,14 +795,16 @@ class Test_Cashback_Multicurrency extends WP_UnitTestCase {
 				$done = ! $paid_meanwhile;
 				add_filter(
 					'woo_wallet_db_lock_timeout',
-					function ( $timeout ) use ( &$done, $id, $wpdb ) {
+					function ( $timeout ) use ( &$done, $id, $user, $currency, $wpdb ) {
 						if ( ! $done ) {
 							$done = true;
+							$txn  = woo_wallet()->wallet->debit( $user, wc_get_order( $id )->get_total(), 'other request', array( 'currency' => $currency ) );
+							update_wallet_transaction_meta( $txn, '_order_payment_order_id', $id, $user );
 							if ( \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled() ) {
-								$wpdb->update( $wpdb->prefix . 'wc_orders', array( 'transaction_id' => '999999' ), array( 'id' => $id ) ); // phpcs:ignore WordPress.DB
+								$wpdb->update( $wpdb->prefix . 'wc_orders', array( 'transaction_id' => $txn ), array( 'id' => $id ) ); // phpcs:ignore WordPress.DB
 							} else {
 								$wpdb->delete( $wpdb->postmeta, array( 'post_id' => $id, 'meta_key' => '_transaction_id' ) ); // phpcs:ignore WordPress.DB
-								$wpdb->insert( $wpdb->postmeta, array( 'post_id' => $id, 'meta_key' => '_transaction_id', 'meta_value' => '999999' ) ); // phpcs:ignore WordPress.DB
+								$wpdb->insert( $wpdb->postmeta, array( 'post_id' => $id, 'meta_key' => '_transaction_id', 'meta_value' => $txn ) ); // phpcs:ignore WordPress.DB
 							}
 						}
 						return $timeout;
@@ -811,7 +813,7 @@ class Test_Cashback_Multicurrency extends WP_UnitTestCase {
 				do_action( 'woocommerce_pre_payment_complete', $id, '' );
 				do_action( 'woocommerce_pre_payment_complete', $id, '' );
 				remove_all_filters( 'woo_wallet_db_lock_timeout' );
-				$this->assertEqualsWithDelta( $paid_meanwhile ? 300.0 : 200.0, $this->ledger( $user ), 0.01, $currency );
+				$this->assertEqualsWithDelta( 200.0, $this->ledger( $user ), 0.01, $currency );
 			}
 		}
 	}
@@ -915,6 +917,43 @@ class Test_Cashback_Multicurrency extends WP_UnitTestCase {
 			$this->assertCount( 0, $fresh->get_fees(), $currency );
 			$this->assertEqualsWithDelta( 90.0, (float) $fresh->get_total(), 0.001, $currency );
 			$this->assertSame( '', $fresh->get_meta( '_coupon_cashback_amount' ), $currency );
+		}
+	}
+
+	/**
+	 * N7: the order still carries the id of another gateway's failed attempt, or of a wallet
+	 * debit made for another order or by another customer. Paying by wallet must debit it, once.
+	 * A debit from before 1.7.6, not linked to an order, still counts as paid.
+	 */
+	public function test_wallet_gateway_debits_when_order_has_foreign_transaction_id() {
+		$other = self::factory()->user->create( array( 'role' => 'customer' ) );
+		woo_wallet()->wallet->credit( $other, 50, 'seed', array( 'currency' => 'USD' ) );
+		$others_debit = woo_wallet()->wallet->debit( $other, 10, 'theirs', array( 'currency' => 'USD' ) );
+		foreach ( array( 'USD', 'KWD', 'INR' ) as $currency ) {
+			foreach ( array( 'ch_3Failed', '60123456789', '4E12', 'theirs', 'other order', 'legacy' ) as $case ) {
+				$order = $this->make_order( $this->product(), $currency ); // 100 USD.
+				$user  = $order->get_customer_id();
+				woo_wallet()->wallet->credit( $user, 300, 'seed', array( 'currency' => 'USD' ) );
+				$txn = $case;
+				if ( 'theirs' === $case ) {
+					$txn = $others_debit;
+				} elseif ( 'other order' === $case || 'legacy' === $case ) {
+					$txn = woo_wallet()->wallet->debit( $user, 100, $case, array( 'currency' => 'USD' ) );
+					if ( 'other order' === $case ) {
+						update_wallet_transaction_meta( $txn, '_order_payment_order_id', $order->get_id() + 1000000, $user );
+					}
+				}
+				$order->set_payment_method( 'wallet' );
+				$order->set_transaction_id( $txn );
+				$order->set_status( 'failed' );
+				$order->save();
+
+				wc_get_order( $order->get_id() )->payment_complete();
+				do_action( 'woocommerce_pre_payment_complete', $order->get_id(), '' );
+
+				$this->assertEqualsWithDelta( 'other order' === $case ? 100.0 : 200.0, $this->ledger( $user ), 0.01, "$currency $case" );
+				$this->assertTrue( wc_get_order( $order->get_id() )->is_paid(), "$currency $case" );
+			}
 		}
 	}
 }
