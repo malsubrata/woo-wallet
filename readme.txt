@@ -164,6 +164,7 @@ Nothing is sent unless the administrator ticks the consent box (unticked by defa
 * Fix - The {order_id} placeholder is filled in for wallet payments, refunds and cashback adjustments. Existing transactions are not changed.
 * Tweak - Orders whose cashback was recalculated before this update may be adjusted again if you recalculate them. Check the order's wallet transactions first.
 * Tweak - Removed the ended Black Friday offer from the admin screens.
+* Tweak - Tested with WordPress 7.2.
 * Tweak - Developers: woo_wallet_total_order_cashback_amount now includes recalculation adjustments, and woo_wallet_partial_payment_refunded can fire in more cases.
 
 [See changelog for all versions](https://raw.githubusercontent.com/malsubrata/woo-wallet/master/changelog.txt).
