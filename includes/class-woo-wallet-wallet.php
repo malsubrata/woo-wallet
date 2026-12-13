@@ -376,20 +376,33 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 * Has the wallet already been charged for $order?
 		 *
 		 * A transaction id alone is no proof: a failed attempt with another gateway leaves
-		 * its own id on the order. It must be a debit of this customer, made for this order
-		 * (debits from before 1.7.6 are not linked to one and are accepted).
+		 * its own id on the order. It must be a debit linked to this order, whoever's it is:
+		 * a guest order (customer 0) is paid from the wallet of the customer logged in. Debits
+		 * from before 1.7.6 have no link and are accepted when they are this customer's.
 		 *
 		 * @since 1.7.6
 		 * @param WC_Order $order Order.
 		 * @return bool
 		 */
 		public function is_order_debited( $order ): bool {
-			$row = $this->get_wallet_payment_row( $order );
-			if ( ! $row ) {
+			$row = $this->is_wallet_paid_order( $order ) ? get_wallet_transaction( absint( $order->get_transaction_id( 'edit' ) ) ) : null;
+			if ( ! $row || 'debit' !== $row->type || (float) $row->amount <= 0 ) {
 				return false;
 			}
 			$owner = absint( get_wallet_transaction_meta( $row->transaction_id, '_order_payment_order_id', 0 ) );
-			return ! $owner || $owner === $order->get_id();
+			return $owner ? $owner === $order->get_id() : (int) $row->user_id === $this->get_order_payer_id( $order );
+		}
+
+		/**
+		 * Whose wallet pays $order: its customer's, or for a guest order the logged-in user's.
+		 *
+		 * @since 1.7.6
+		 * @param WC_Order $order Order.
+		 * @return int 0 = nobody's.
+		 */
+		public function get_order_payer_id( $order ): int {
+			$customer_id = (int) $order->get_customer_id( 'edit' );
+			return $customer_id ? $customer_id : get_current_user_id();
 		}
 
 		/**
@@ -1345,6 +1358,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 *
 		 * @param WC_Order|int $order order.
 		 * @return void
+		 * @throws Exception When the wallet amount changed after it was taken: stops the payment (1.7.6).
 		 */
 		public function woocommerce_order_processed( $order ) {
 			if ( ! $order instanceof WC_Order ) {
@@ -1366,6 +1380,46 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			}
 			// Update partial payment session.
 			update_wallet_partial_payment_session();
+
+			// The debit could not follow the changed fee: do not let the gateway charge a total that ignores it.
+			$state = $this->is_partial_payment_debited_on_paid_status() ? '' : $this->get_fresh_partial_payment_review_state( $order->get_id() );
+			if ( 0 === strpos( $state, 'debit:' ) ) {
+				$message = $this->get_partial_payment_stop_message( $state );
+				if ( doing_action( 'woocommerce_store_api_checkout_order_processed' ) ) {
+					throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException( 'woo_wallet_partial_payment_changed', esc_html( $message ), 400 );
+				}
+				throw new Exception( esc_html( $message ) );
+			}
+		}
+
+		/**
+		 * Review state of an order, read past every cache.
+		 *
+		 * @param int $order_id order id.
+		 * @return string
+		 * @since 1.7.6
+		 */
+		private function get_fresh_partial_payment_review_state( $order_id ): string {
+			$fresh = WOO_Wallet_Helper::get_order_for_update( $order_id );
+			return $fresh ? $this->get_partial_payment_review_state( $fresh ) : '';
+		}
+
+		/**
+		 * What to tell the customer when the wallet share stops a payment.
+		 *
+		 * @param string $state from get_partial_payment_review_state().
+		 * @return string
+		 * @since 1.7.6
+		 */
+		private function get_partial_payment_stop_message( string $state ): string {
+			switch ( strtok( $state, ':' ) ) {
+				case 'debit':
+					return __( 'The wallet amount on this order changed after it was taken from your wallet, so no payment was made. Cancel this order from your account to get the wallet amount back, then order again, or contact us.', 'woo-wallet' );
+				case 'failed': // The order is on-hold, which cannot be paid again.
+					return __( 'The wallet amount on this order could not be taken from your wallet, so no payment was made. The order is on hold. Please contact us to complete it.', 'woo-wallet' );
+				default: // Still payable: the wallet was busy.
+					return __( 'The wallet amount on this order could not be taken from your wallet, so no payment was made. Please try again or contact us.', 'woo-wallet' );
+			}
 		}
 
 		/**
@@ -1417,11 +1471,10 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			}
 			$this->debit_partial_payment_for_order( $order, true );
 
-			$fresh = WOO_Wallet_Helper::get_order_for_update( $order->get_id() );
-			$state = $fresh ? $this->get_partial_payment_review_state( $fresh ) : '';
+			$state = $this->get_fresh_partial_payment_review_state( $order->get_id() );
 			// Not for a share already refunded: that payment is accepted and then held, as before.
 			if ( in_array( strtok( $state, ':' ), array( 'undebited', 'failed', 'debit' ), true ) ) {
-				wc_add_notice( __( 'The wallet amount on this order could not be taken from your wallet, so no payment was made. Please try again or contact us.', 'woo-wallet' ), 'error' );
+				wc_add_notice( $this->get_partial_payment_stop_message( $state ), 'error' );
 			}
 		}
 
@@ -1443,7 +1496,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 * verify_partial_payment_on_paid_status() holds a mismatch instead.
 		 *
 		 * @param WC_Order $order     order.
-		 * @param bool     $reconcile adjust an existing debit whose fee changed (checkout only).
+		 * @param bool     $reconcile adjust an existing debit whose fee was raised (checkout and order-pay).
 		 * @return void
 		 * @since 1.6.4
 		 */
@@ -1493,9 +1546,9 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 						return;
 					}
 					// Unchanged fee (duplicate checkout call): no-op.
-					// Changed fee: the earlier debit is reversed and, if a wallet fee remains,
-					// debited again below at the new amount, so the order always carries
-					// exactly one live debit matching its fee.
+					// Raised fee: the earlier debit is reversed and debited again below at the
+					// new amount, so the order always carries exactly one live debit.
+					// Lowered fee: the debit stays and the caller stops the payment.
 					$locked_order = $this->reverse_stale_partial_payment_debit( $locked_order, $partial_payment_amount );
 					if ( ! $locked_order ) {
 						return;
@@ -1505,7 +1558,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					return;
 				}
 
-				$transaction_id = $this->debit(
+				// No customer (guest, or deleted account): debit( 0 ) would charge whoever is paying.
+				$transaction_id = ! $locked_order->get_customer_id() ? false : $this->debit(
 					$locked_order->get_customer_id(),
 					$partial_payment_amount,
 					__( 'For order payment #', 'woo-wallet' ) . $locked_order->get_order_number(),
@@ -1719,8 +1773,9 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			$state = '';
 			if ( $order->get_meta( '_woo_wallet_partial_payment_refunded' ) ) {
 				// Refunded by a cancellation, then pushed to a paid status (a customer's cancel
-				// link racing a COD checkout): the wallet share is back in the wallet.
-				if ( $order->get_meta( '_woo_wallet_partial_payment_cancel_reversed' ) && $fee > 0 ) {
+				// link racing a COD checkout): the wallet share is back in the wallet. Also without a
+				// wallet fee: it may have been dropped after a gateway payment for the rest was opened.
+				if ( $order->get_meta( '_woo_wallet_partial_payment_cancel_reversed' ) ) {
 					$state = 'cancelled:' . wc_format_decimal( $fee );
 				} elseif ( $fee > 0 && ( $order->get_meta( '_woo_wallet_partial_payment_redebit_refused' ) || $order->get_meta( '_woo_wallet_partial_payment_refunded_unpaid' ) ) ) {
 					// Refunded, then resumed or reopened (the debit was refused), or refunded while
@@ -1780,8 +1835,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		}
 
 		/**
-		 * Reverse an order's partial-payment debit when the wallet fee on the order no
-		 * longer matches the amount that debit was taken for.
+		 * Reverse an order's partial-payment debit when the wallet fee on the order is now
+		 * higher than the amount that debit was taken for.
 		 *
 		 * WooCommerce reuses a pending/failed order on a checkout retry when the cart hash
 		 * matches, and rebuilds its fee and shipping lines while keeping its meta. Without
@@ -1800,7 +1855,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 * @param float    $current_fee wallet fee now on the order, in the order currency.
 		 * @return WC_Order|false Fresh order with the marker cleared (caller debits
 		 *                        $current_fee), or false when nothing more must happen
-		 *                        (fee unchanged, or order held for review).
+		 *                        (fee unchanged or lowered, or order held for review).
 		 * @since 1.7.6
 		 */
 		private function reverse_stale_partial_payment_debit( $order, float $current_fee ) {
@@ -1814,6 +1869,16 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			}
 			if ( strtoupper( (string) $debit->original_currency ) === strtoupper( (string) $order->get_currency( 'edit' ) )
 				&& abs( (float) $debit->original_amount - $current_fee ) < 1e-6 ) {
+				return false;
+			}
+			// Only a raised fee on an unpaid order may move the debit. A gateway payment opened for
+			// the old remainder can still complete: return any of the wallet share now and the store
+			// is paid short. The kept debit no longer matches the fee, so the order is held if paid,
+			// and cancelling it gives the customer the amount back.
+			if ( strtoupper( (string) $debit->original_currency ) !== strtoupper( (string) $order->get_currency( 'edit' ) )
+				|| $current_fee < (float) $debit->original_amount
+				|| $order->get_date_paid( 'edit' )
+				|| ! $order->has_status( array_merge( array( 'checkout-draft' ), (array) apply_filters( 'woocommerce_valid_order_statuses_for_payment', array( 'pending', 'failed' ), $order ) ) ) ) { // phpcs:ignore WooCommerce.Commenting.CommentHooks.MissingHookComment -- WooCommerce core filter.
 				return false;
 			}
 

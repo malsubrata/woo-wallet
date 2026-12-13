@@ -956,4 +956,34 @@ class Test_Cashback_Multicurrency extends WP_UnitTestCase {
 			}
 		}
 	}
+
+	/**
+	 * A logged-in customer pays a guest order (customer 0) by wallet. The debit is the payer's,
+	 * so a second submit must recognise it by its order, and take nothing. An id left by
+	 * another gateway is still no proof of payment.
+	 */
+	public function test_guest_order_paid_by_wallet_is_debited_once() {
+		$bystander = self::factory()->user->create( array( 'role' => 'customer' ) );
+		woo_wallet()->wallet->credit( $bystander, 300, 'seed', array( 'currency' => 'USD' ) );
+		foreach ( array( 'USD', 'KWD', 'INR' ) as $currency ) {
+			foreach ( array( '', 'ch_3Failed', '60123456789' ) as $old_id ) {
+				$payer = self::factory()->user->create( array( 'role' => 'customer' ) );
+				woo_wallet()->wallet->credit( $payer, 300, 'seed', array( 'currency' => 'USD' ) );
+				$order = $this->make_order( $this->product(), $currency ); // 100 USD.
+				$order->set_customer_id( 0 );
+				$order->set_payment_method( 'wallet' );
+				$order->set_transaction_id( $old_id );
+				$order->set_status( 'pending' );
+				$order->save();
+				wp_set_current_user( $payer );
+				woo_wallet()->wallet->get_wallet_balance( $bystander, 'edit' ); // The last user the wallet object handled.
+
+				do_action( 'woocommerce_pre_payment_complete', $order->get_id(), '' );
+				do_action( 'woocommerce_pre_payment_complete', $order->get_id(), '' );
+
+				$this->assertEqualsWithDelta( 200.0, $this->ledger( $payer ), 0.01, "$currency '$old_id'" );
+				$this->assertEqualsWithDelta( 300.0, $this->ledger( $bystander ), 0.01, "$currency '$old_id'" );
+			}
+		}
+	}
 }

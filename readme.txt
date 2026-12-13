@@ -156,6 +156,7 @@ Nothing is sent unless the administrator ticks the consent box (unticked by defa
 * Security - Fixed cashback, the maximum cashback and the minimum cart amount follow your store-currency settings on multi-currency stores. Props to kta1kri (https://github.com/kta1kri) for responsible disclosure.
 * Security - Hardened how cashback is worked out when an order is paid.
 * Fix - Orders paid without their wallet amount, such as when it was refunded before payment, go on hold for review. To accept one, change its status by hand.
+* Fix - If the wallet amount on an unpaid order is lowered after it was taken, payment stops and the customer is asked to cancel the order, which returns the wallet amount.
 * Fix - When the wallet balance equals the order total, the wallet pays in full instead of leaving 0.01 to pay.
 * Fix - Fixed cases where top-ups, cashback and wallet payments could be recorded twice for the same order.
 * Fix - Improved how the wallet payment method confirms that an order has been paid.

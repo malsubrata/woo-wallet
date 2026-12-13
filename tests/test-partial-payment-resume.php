@@ -49,6 +49,13 @@ class Test_Partial_Payment_Resume extends WP_UnitTestCase {
 	private $user_id;
 
 	/**
+	 * Error shown by the last before_order_pay().
+	 *
+	 * @var string
+	 */
+	private $last_notice = '';
+
+	/**
 	 * Fresh customer, USD base, test FX provider.
 	 */
 	public function set_up() {
@@ -161,9 +168,15 @@ class Test_Partial_Payment_Resume extends WP_UnitTestCase {
 	 * Run the checkout hook (an order_created-mode debit attempt).
 	 *
 	 * @param int $order_id order id.
+	 * @return string Error that stops the payment, '' = the gateway is called.
 	 */
 	private function checkout( $order_id ) {
-		woo_wallet()->wallet->woocommerce_order_processed( wc_get_order( $order_id ) );
+		try {
+			woo_wallet()->wallet->woocommerce_order_processed( wc_get_order( $order_id ) );
+		} catch ( Exception $e ) {
+			return $e->getMessage();
+		}
+		return '';
 	}
 
 	/**
@@ -186,35 +199,91 @@ class Test_Partial_Payment_Resume extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Fee shrinks on resume: the excess goes back.
+	 * Fee shrinks or goes away after it was debited. A gateway payment for the old, smaller
+	 * remainder may still be open, so the debit stays, the new payment is stopped on both
+	 * routes, and the old payment completing the order is held.
+	 *
+	 * @dataProvider undebited_currencies
+	 * @param string $currency order currency.
+	 * @param float  $fee      wallet fee, order currency.
+	 * @param float  $base     its base value.
 	 */
-	public function test_resumed_order_with_smaller_fee_returns_the_excess() {
-		woo_wallet()->wallet->credit( $this->user_id, 200, 'seed' );
-		$order = $this->make_order( 101 );
-		$this->checkout( $order->get_id() );
+	public function test_lowered_fee_keeps_the_debit_and_stops_the_payment( $currency, $fee, $base ) {
+		self::$active = 'USD' === $currency ? 'KWD' : 'USD';
+		foreach ( array( 0, $fee / 2 ) as $lowered ) {
+			$before = $this->raw();
+			woo_wallet()->wallet->credit( $this->user_id, 200, 'seed', array( 'currency' => 'USD' ) );
+			$order = $this->make_order( $fee, $currency );
+			$this->assertSame( '', $this->checkout( $order->get_id() ) );
+			$this->set_fee( $order->get_id(), $lowered );
 
-		$this->set_fee( $order->get_id(), 1 );
-		$this->checkout( $order->get_id() );
+			$this->assertSame( 1, $this->before_order_pay( $order->get_id() ) );
+			$this->assertNotSame( '', $this->checkout( $order->get_id() ) );
+			$this->assertEqualsWithDelta( $before + 200.0 - $base, $this->raw(), 0.001 );
+			$this->assertSame( 'pending', $this->status( $order->get_id() ) ); // The customer can still cancel it.
 
-		$this->assertEqualsWithDelta( 199.0, $this->raw(), 0.001 );
-		$this->assertEqualsWithDelta( 1.0, (float) wc_get_order( $order->get_id() )->get_meta( '_partial_payment_base_amount' ), 0.001 );
+			wc_get_order( $order->get_id() )->payment_complete( 'ch_old' );
+			$this->assertSame( 'on-hold', $this->status( $order->get_id() ) );
+			$this->assertEqualsWithDelta( $before + 200.0 - $base, $this->raw(), 0.001 );
+		}
 	}
 
 	/**
-	 * Fee removed on resume: the debit is fully returned and the marker cleared.
+	 * Same, then the customer cancels to get the wallet amount back and the old payment lands.
 	 */
-	public function test_resumed_order_with_fee_removed_returns_the_debit() {
+	public function test_old_payment_after_lowered_fee_and_cancel_is_held() {
+		woo_wallet()->wallet->credit( $this->user_id, 80, 'seed' );
+		$order = $this->make_order( 80 );
+		$this->checkout( $order->get_id() );
+		$this->set_fee( $order->get_id(), 0 );
+		wc_get_order( $order->get_id() )->update_status( 'cancelled' );
+		$this->assertEqualsWithDelta( 80.0, $this->raw(), 0.001 );
+
+		wc_get_order( $order->get_id() )->payment_complete( 'ch_old' );
+		$this->assertSame( 'on-hold', $this->status( $order->get_id() ) );
+	}
+
+	/**
+	 * A raised fee is not adjusted once the order is paid or awaiting confirmation.
+	 */
+	public function test_raised_fee_is_not_adjusted_once_payment_started() {
 		woo_wallet()->wallet->credit( $this->user_id, 200, 'seed' );
 		$order = $this->make_order( 50 );
 		$this->checkout( $order->get_id() );
+		wc_get_order( $order->get_id() )->update_status( 'on-hold' );
+		$this->set_fee( $order->get_id(), 80 );
 
-		$this->set_fee( $order->get_id(), 0 );
+		$this->assertSame( 1, $this->before_order_pay( $order->get_id() ) );
+		$this->assertEqualsWithDelta( 150.0, $this->raw(), 0.001 );
+		$this->assertSame( 2, $this->rows() );
+	}
+
+	/**
+	 * The store API gets an error it can show, not a generic 500.
+	 */
+	public function test_store_api_checkout_with_lowered_fee_returns_a_route_error() {
+		woo_wallet()->wallet->credit( $this->user_id, 80, 'seed' );
+		$order = $this->make_order( 80 );
 		$this->checkout( $order->get_id() );
+		$this->set_fee( $order->get_id(), 0 );
+		wc_load_cart();
 
+		$this->expectException( \Automattic\WooCommerce\StoreApi\Exceptions\RouteException::class );
+		do_action( 'woocommerce_store_api_checkout_order_processed', wc_get_order( $order->get_id() ) );
+	}
+
+	/**
+	 * An order without a customer has no wallet: never charge whoever pays it.
+	 */
+	public function test_order_pay_of_a_guest_order_takes_nothing_from_the_payer() {
+		woo_wallet()->wallet->credit( $this->user_id, 200, 'seed' );
+		wp_set_current_user( $this->user_id );
+		$order = $this->make_order( 80 );
+		$order->set_customer_id( 0 );
+		$order->save();
+
+		$this->assertSame( 1, $this->before_order_pay( $order->get_id() ) );
 		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
-		$fresh = wc_get_order( $order->get_id() );
-		$this->assertEmpty( $fresh->get_meta( '_partial_pay_through_wallet_compleate' ) );
-		$this->assertEmpty( $fresh->get_meta( '_partial_payment_base_amount' ) );
 	}
 
 	/**
@@ -304,17 +373,18 @@ class Test_Partial_Payment_Resume extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Same number, different currency on resume: 10 USD → 10 INR is a change.
+	 * Same number, different currency on resume (10 USD to 10 INR): a change, and not one that
+	 * can be called a raise, so the debit stays and the payment is stopped.
 	 */
-	public function test_currency_change_with_same_number_is_reconciled() {
+	public function test_currency_change_with_same_number_is_stopped() {
 		woo_wallet()->wallet->credit( $this->user_id, 100, 'seed', array( 'currency' => 'USD' ) );
 		$order = $this->make_order( 10, 'USD' );
 		$this->checkout( $order->get_id() );
 
 		$this->set_fee( $order->get_id(), 10, 'INR' );
-		$this->checkout( $order->get_id() );
 
-		$this->assertEqualsWithDelta( 100 - round( 10 / 83, 2 ), $this->raw(), 0.001 );
+		$this->assertNotSame( '', $this->checkout( $order->get_id() ) );
+		$this->assertEqualsWithDelta( 90.0, $this->raw(), 0.001 );
 	}
 
 	/**
@@ -762,7 +832,7 @@ class Test_Partial_Payment_Resume extends WP_UnitTestCase {
 		};
 		add_filter( 'woo_wallet_transactions_args', $boom );
 		try {
-			$this->checkout( $order->get_id() );
+			woo_wallet()->wallet->woocommerce_order_processed( wc_get_order( $order->get_id() ) );
 			$this->fail( 'Exception must propagate.' );
 		} catch ( RuntimeException $e ) {
 			$this->assertSame( 'db gone', $e->getMessage() );
@@ -794,7 +864,7 @@ class Test_Partial_Payment_Resume extends WP_UnitTestCase {
 		};
 		add_action( 'woo_wallet_transaction_recorded', $boom, 10, 4 );
 		try {
-			$this->checkout( $order->get_id() );
+			woo_wallet()->wallet->woocommerce_order_processed( wc_get_order( $order->get_id() ) );
 			$this->fail( 'Exception must propagate.' );
 		} catch ( RuntimeException $e ) {
 			$this->assertSame( 'listener failed', $e->getMessage() );
@@ -1063,7 +1133,8 @@ class Test_Partial_Payment_Resume extends WP_UnitTestCase {
 		wc_load_cart();
 		wc_clear_notices();
 		do_action( 'woocommerce_before_pay_action', wc_get_order( $order_id ) );
-		$errors = wc_notice_count( 'error' );
+		$errors            = wc_notice_count( 'error' );
+		$this->last_notice = $errors ? wc_get_notices( 'error' )[0]['notice'] : '';
 		wc_clear_notices();
 		return $errors;
 	}
@@ -1130,6 +1201,7 @@ class Test_Partial_Payment_Resume extends WP_UnitTestCase {
 		$this->assertSame( 1, $this->before_order_pay( $order->get_id() ) );
 		$this->assertEqualsWithDelta( 5.0, $this->raw(), 0.001 );
 		$this->assertSame( 'on-hold', $this->status( $order->get_id() ) );
+		$this->assertStringNotContainsString( 'try again', $this->last_notice ); // On-hold cannot be paid.
 	}
 
 	/**

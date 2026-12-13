@@ -187,8 +187,10 @@ if ( class_exists( 'WC_Payment_Gateway' ) ) {
 				if ( ! $order || 'wallet' !== $order->get_payment_method( 'edit' ) || woo_wallet()->wallet->is_order_debited( $order ) || ! $order->has_status( apply_filters( 'woocommerce_valid_order_statuses_for_payment_complete', array( 'on-hold', 'pending', 'failed', 'cancelled' ), $order ) ) ) {
 					return;
 				}
-				$wallet_response = woo_wallet()->wallet->debit(
-					$order->get_customer_id( 'edit' ),
+				// Named, never 0: debit( 0 ) falls back to the last user the wallet object handled.
+				$payer_id        = woo_wallet()->wallet->get_order_payer_id( $order );
+				$wallet_response = ! $payer_id ? false : woo_wallet()->wallet->debit(
+					$payer_id,
 					$order->get_total( 'edit' ),
 					apply_filters( 'woo_wallet_order_payment_description', __( 'For order payment #', 'woo-wallet' ) . $order->get_order_number(), $order ),
 					array(
@@ -201,7 +203,7 @@ if ( class_exists( 'WC_Payment_Gateway' ) ) {
 					// Saved before the action: a listener that throws must not lose the proof of payment.
 					$order->set_transaction_id( $wallet_response );
 					$order->save();
-					update_wallet_transaction_meta( $wallet_response, '_order_payment_order_id', $order->get_id(), $order->get_customer_id( 'edit' ) );
+					update_wallet_transaction_meta( $wallet_response, '_order_payment_order_id', $order->get_id(), $payer_id );
 				} elseif ( ! woo_wallet()->wallet->accepts_currency( $order->get_currency( 'edit' ) ) ) {
 					$order->add_order_note( Woo_Wallet_Wallet::unpriceable_currency_message( $order->get_currency( 'edit' ) ) );
 					throw new Exception( esc_html__( 'Wallet payment is not available in this currency. Please choose another currency or payment method.', 'woo-wallet' ) );
