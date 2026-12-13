@@ -151,17 +151,17 @@ Nothing is sent unless the administrator ticks the consent box (unticked by defa
 
 == Changelog ==
 
-= v1.7.6 (Unreleased) =
-* Security - Orders part-paid from the wallet are checked against what the wallet actually paid before they are completed. Props to Joost Grunwald for responsible disclosure.
-* Security - Fixed cashback, the maximum cashback and the minimum cart amount follow your store-currency settings on multi-currency stores. Props to kta1kri (https://github.com/kta1kri) for responsible disclosure.
+= v1.7.6 (December 13, 2026) =
+* Security - Added checks that compare orders part-paid from the wallet with what the wallet actually paid. Props to Joost Grunwald for responsible disclosure.
+* Security - Fixed-amount cashback, the maximum cashback and the minimum cart amount follow your store-currency settings on multi-currency stores. Props to kta1kri (https://github.com/kta1kri) for responsible disclosure.
 * Security - Hardened how cashback is worked out when an order is paid.
-* Fix - Orders paid without their wallet amount, such as when it was refunded before payment, go on hold for review. To accept one, change its status by hand.
-* Fix - If the wallet amount on an unpaid order is lowered after it was taken, payment stops and the customer is asked to cancel the order, which returns the wallet amount.
+* Fix - Orders found to be paid without their wallet amount, such as when it was refunded before payment, go on hold for review. To accept one, change its status by hand.
+* Fix - If the wallet amount on an unpaid order is lowered after it was taken, payment stops and the customer is asked to cancel the order or contact the store.
 * Fix - When the wallet balance equals the order total, the wallet pays in full instead of leaving 0.01 to pay.
 * Fix - Fixed cases where top-ups, cashback and wallet payments could be recorded twice for the same order.
-* Fix - Improved how the wallet payment method confirms that an order has been paid.
+* Fix - Guest orders paid from a wallet are charged once, and the wallet payment method confirms paid orders more reliably.
 * Fix - Retrying a failed payment in the block checkout no longer adds the coupon cashback amount to the order total again.
-* Fix - "Recalculate order cashback" keeps coupon cashback and no longer adjusts the wallet again when run twice, and later cancellations take back only the cashback the customer kept.
+* Fix - "Recalculate order cashback" keeps coupon cashback and does not adjust the wallet again when run twice, and later cancellations take back only the cashback the customer kept.
 * Fix - The {order_id} placeholder is filled in for wallet payments, refunds and cashback adjustments. Existing transactions are not changed.
 * Tweak - Orders whose cashback was recalculated before this update may be adjusted again if you recalculate them. Check the order's wallet transactions first.
 * Tweak - Removed the ended Black Friday offer from the admin screens.
@@ -173,4 +173,4 @@ Nothing is sent unless the administrator ticks the consent box (unticked by defa
 == Upgrade Notice ==
 
 = 1.7.6 =
-Security: fixes cashback amounts on multi-currency stores and orders part-paid from the wallet. Orders paid without their wallet amount now go on hold for review; change the status by hand to accept them.
+Security: corrects cashback amounts on multi-currency stores and adds checks for orders part-paid from the wallet. Orders found to be paid without their wallet amount go on hold for review; change the status by hand to accept them.
