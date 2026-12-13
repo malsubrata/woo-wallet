@@ -61,19 +61,6 @@ if ( ! class_exists( 'Woo_Wallet_Go_Pro_Page' ) ) :
 		}
 
 		/**
-		 * Button label: names the sale price only while the offer runs.
-		 *
-		 * @return string
-		 */
-		private static function get_pro_label() {
-			if ( Woo_Wallet_Pro_Campaign::is_active() ) {
-				/* translators: %s: Black Friday first-year price, e.g. $55. */
-				return sprintf( __( 'Get TeraWallet Pro for %s', 'woo-wallet' ), Woo_Wallet_Pro_Campaign::SALE_PRICE );
-			}
-			return __( 'Get TeraWallet Pro', 'woo-wallet' );
-		}
-
-		/**
 		 * Class constructor.
 		 */
 		public function __construct() {
@@ -374,7 +361,6 @@ if ( ! class_exists( 'Woo_Wallet_Go_Pro_Page' ) ) :
 		 * peak interest, so the price is stated here instead.
 		 */
 		private function render_hero() {
-			$sale = Woo_Wallet_Pro_Campaign::is_active();
 			?>
 			<section class="tw-hero">
 				<div class="tw-hero__lead">
@@ -384,8 +370,8 @@ if ( ! class_exists( 'Woo_Wallet_Go_Pro_Page' ) ) :
 						<?php esc_html_e( 'Withdrawals, credit expiry, milestone and birthday bonuses, top-up bonus campaigns, wallet coupons, bulk imports, breakage reporting and AffiliateWP payouts.', 'woo-wallet' ); ?>
 					</p>
 					<div class="tw-hero__cta">
-						<a class="tw-btn tw-btn--light<?php echo Woo_Wallet_Pro_Campaign::is_active() ? ' tw-btn--sale' : ''; ?>" href="<?php echo esc_url( woo_wallet_pro_url( 'hero' ) ); ?>" target="_blank" rel="noopener noreferrer">
-							<?php echo esc_html( self::get_pro_label() ); ?>
+						<a class="tw-btn tw-btn--light" href="<?php echo esc_url( woo_wallet_pro_url( 'hero' ) ); ?>" target="_blank" rel="noopener noreferrer">
+							<?php esc_html_e( 'Get TeraWallet Pro', 'woo-wallet' ); ?>
 							<span class="tw-btn__arrow" aria-hidden="true">&rarr;</span>
 						</a>
 						<p class="tw-hero__reassure">
@@ -396,38 +382,10 @@ if ( ! class_exists( 'Woo_Wallet_Go_Pro_Page' ) ) :
 				</div>
 				<div class="tw-hero__panel">
 					<?php // Composed rather than printed through price_label(): the design sets the amount apart from its qualifiers. self::PRICE stays the one source of the number. ?>
-					<?php if ( $sale ) : ?>
-						<p class="tw-price tw-price--sale">
-							<del class="tw-price__was"><span class="screen-reader-text"><?php echo esc_html( sprintf( /* translators: %s: regular price, e.g. $79. */ __( 'Regular price %s', 'woo-wallet' ), Woo_Wallet_Pro_Campaign::REGULAR ) ); ?></span><span aria-hidden="true"><?php echo esc_html( Woo_Wallet_Pro_Campaign::REGULAR ); ?></span></del>
-							<span class="tw-price__amount"><span class="screen-reader-text"><?php esc_html_e( 'Black Friday price', 'woo-wallet' ); ?> </span><?php echo esc_html( Woo_Wallet_Pro_Campaign::SALE_PRICE ); ?></span>
-						</p>
-						<p class="tw-price__renews">
-							<?php
-							printf(
-								/* translators: %s: regular yearly price, e.g. $79. */
-								esc_html__( 'first year, then %s/year', 'woo-wallet' ),
-								esc_html( self::PRICE )
-							);
-							?>
-						</p>
-						<p class="tw-price__save">
-							<span class="tw-price__tag">
-								<?php
-								printf(
-									/* translators: %s: amount saved, e.g. $24. */
-									esc_html__( 'Save %s · Black Friday', 'woo-wallet' ),
-									esc_html( Woo_Wallet_Pro_Campaign::SAVING )
-								);
-								?>
-							</span>
-							<span class="tw-price__deadline"><?php echo esc_html( Woo_Wallet_Pro_Campaign::deadline_text() ); ?></span>
-						</p>
-					<?php else : ?>
-						<p class="tw-price">
-							<span class="tw-price__amount"><?php echo esc_html( self::PRICE ); ?></span>
-							<span class="tw-price__term"><?php esc_html_e( '/ year', 'woo-wallet' ); ?></span>
-						</p>
-					<?php endif; ?>
+					<p class="tw-price">
+						<span class="tw-price__amount"><?php echo esc_html( self::PRICE ); ?></span>
+						<span class="tw-price__term"><?php esc_html_e( '/ year', 'woo-wallet' ); ?></span>
+					</p>
 					<div class="tw-hero__rule" aria-hidden="true"></div>
 					<div class="tw-hero__licence">
 						<p><?php esc_html_e( 'One licence covers one site.', 'woo-wallet' ); ?></p>
@@ -638,20 +596,11 @@ if ( ! class_exists( 'Woo_Wallet_Go_Pro_Page' ) ) :
 						<div class="tw-compare__foot">
 							<span>
 								<?php
-								if ( Woo_Wallet_Pro_Campaign::is_active() ) {
-									printf(
-										/* translators: 1: sale price, e.g. $55. 2: regular yearly price, e.g. $79. */
-										esc_html__( 'Everything in the Pro column: %1$s first year, then %2$s/year.', 'woo-wallet' ),
-										esc_html( Woo_Wallet_Pro_Campaign::SALE_PRICE ),
-										esc_html( Woo_Wallet_Pro_Campaign::REGULAR )
-									);
-								} else {
-									printf(
-										/* translators: %s: yearly price, e.g. $79. */
-										esc_html__( 'Everything in the Pro column, %s per year.', 'woo-wallet' ),
-										esc_html( self::price_label() )
-									);
-								}
+								printf(
+									/* translators: %s: yearly price, e.g. $79. */
+									esc_html__( 'Everything in the Pro column, %s per year.', 'woo-wallet' ),
+									esc_html( self::price_label() )
+								);
 								?>
 							</span>
 							<a href="<?php echo esc_url( woo_wallet_pro_url( 'comparison-table' ) ); ?>" target="_blank" rel="noopener noreferrer">
@@ -813,21 +762,6 @@ if ( ! class_exists( 'Woo_Wallet_Go_Pro_Page' ) ) :
 					'a' => esc_html__( 'Compatibility releases for WooCommerce and WordPress, new module features, security fixes, and direct email support from the team that maintains the plugin. The licence renews automatically each year until you cancel.', 'woo-wallet' ),
 				),
 			);
-			if ( Woo_Wallet_Pro_Campaign::is_active() ) {
-				array_unshift(
-					$faq,
-					array(
-						'q' => __( 'How does the Black Friday price work?', 'woo-wallet' ),
-						'a' => sprintf(
-							/* translators: 1: sale price, e.g. $55. 2: regular yearly price, e.g. $79. 3: offer end date, e.g. "1 December". */
-							esc_html__( 'The first year is %1$s instead of %2$s. The discount is applied automatically at checkout until %3$s. From the second year the licence renews at the regular %2$s, and you can cancel the renewal at any time.', 'woo-wallet' ),
-							Woo_Wallet_Pro_Campaign::SALE_PRICE,
-							self::PRICE,
-							Woo_Wallet_Pro_Campaign::end_date()
-						),
-					)
-				);
-			}
 			?>
 			<section class="tw-section tw-faq-section">
 				<div class="tw-faq__rail">
@@ -863,26 +797,17 @@ if ( ! class_exists( 'Woo_Wallet_Go_Pro_Page' ) ) :
 					<h2><?php esc_html_e( 'Ready to upgrade?', 'woo-wallet' ); ?></h2>
 					<p>
 						<?php
-						if ( Woo_Wallet_Pro_Campaign::is_active() ) {
-							printf(
-								/* translators: 1: sale price, e.g. $55. 2: regular yearly price, e.g. $79. */
-								esc_html__( 'Everything in Free, plus withdrawals, credit expiry, milestone and birthday bonuses, top-up bonus campaigns, wallet coupons, bulk imports, breakage reporting and AffiliateWP payouts — %1$s for the first year, then %2$s/year.', 'woo-wallet' ),
-								esc_html( Woo_Wallet_Pro_Campaign::SALE_PRICE ),
-								esc_html( Woo_Wallet_Pro_Campaign::REGULAR )
-							);
-						} else {
-							printf(
-								/* translators: %s: yearly price, e.g. $79. */
-								esc_html__( 'Everything in Free, plus withdrawals, credit expiry, milestone and birthday bonuses, top-up bonus campaigns, wallet coupons, bulk imports, breakage reporting and AffiliateWP payouts — %s per year.', 'woo-wallet' ),
-								esc_html( self::price_label() )
-							);
-						}
+						printf(
+							/* translators: %s: yearly price, e.g. $79. */
+							esc_html__( 'Everything in Free, plus withdrawals, credit expiry, milestone and birthday bonuses, top-up bonus campaigns, wallet coupons, bulk imports, breakage reporting and AffiliateWP payouts — %s per year.', 'woo-wallet' ),
+							esc_html( self::price_label() )
+						);
 						?>
 					</p>
 				</div>
 				<div class="tw-bottom-cta__act">
-					<a class="tw-btn tw-btn--light<?php echo Woo_Wallet_Pro_Campaign::is_active() ? ' tw-btn--sale' : ''; ?>" href="<?php echo esc_url( woo_wallet_pro_url( 'footer' ) ); ?>" target="_blank" rel="noopener noreferrer">
-						<?php echo esc_html( self::get_pro_label() ); ?>
+					<a class="tw-btn tw-btn--light" href="<?php echo esc_url( woo_wallet_pro_url( 'footer' ) ); ?>" target="_blank" rel="noopener noreferrer">
+						<?php esc_html_e( 'Get TeraWallet Pro', 'woo-wallet' ); ?>
 						<span class="tw-btn__arrow" aria-hidden="true">&rarr;</span>
 					</a>
 					<p class="tw-bottom-cta__reassure"><?php esc_html_e( '30-day money-back guarantee.', 'woo-wallet' ); ?></p>
@@ -1073,11 +998,6 @@ if ( ! class_exists( 'Woo_Wallet_Go_Pro_Page' ) ) :
 				.tw-price__from,
 				.tw-price__term { font-size: 15px; color: var(--tw-on-dark-muted); }
 				.tw-price__amount { font-size: 48px; font-weight: 500; line-height: 1; letter-spacing: -.03em; }
-				.tw-price--sale { gap: 12px; }
-				.tw-price__was { font-size: 20px; color: var(--tw-on-dark-muted); text-decoration: line-through; text-decoration-thickness: 2px; }
-				.tw-price__renews { margin: 8px 0 0; font-size: 14px; color: var(--tw-on-dark); }
-				.tw-price__save { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 14px 0 0; font-size: 13px; color: var(--tw-on-dark); }
-				.tw-price__tag { padding: 3px 9px; border-radius: 4px; background: #f5b83d; font-weight: 700; color: #15120a; }
 				.tw-hero__rule { height: 1px; background: rgba(255,255,255,.16); margin: 24px 0; }
 				.tw-hero__licence { display: grid; gap: 10px; font-size: 13.5px; line-height: 1.5; color: var(--tw-on-dark); }
 				.tw-hero__licence p { margin: 0; }
@@ -1112,9 +1032,6 @@ if ( ! class_exists( 'Woo_Wallet_Go_Pro_Page' ) ) :
 				.tw-btn--primary:hover, .tw-btn--primary:focus { background: var(--tw-accent-hover); border-color: var(--tw-accent-hover); color: #fff; }
 				.tw-btn:focus { outline: 2px solid var(--tw-accent-soft); outline-offset: 2px; box-shadow: none; }
 				.tw-btn--light:focus { outline-color: #fff; }
-				.woo-wallet-go-pro-wrap .tw-btn--sale, .woo-wallet-go-pro-wrap .tw-btn--sale:hover, .woo-wallet-go-pro-wrap .tw-btn--sale:focus { color: #15120a; }
-				.tw-btn--sale { background: #f5b83d; }
-				.tw-btn--sale:hover, .tw-btn--sale:focus { background: #e5a622; }
 				.tw-btn__arrow { font-family: var(--tw-mono); }
 
 				.woo-wallet-go-pro-wrap a { color: var(--tw-accent); text-decoration: none; }

@@ -307,7 +307,7 @@ class Test_Sell_Content_Replay extends WP_UnitTestCase {
 		$form    = $this->action->tw_sell_content_shortcode_callback( $atts, 'SECRET' );
 		$this->assertStringNotContainsString( 'SECRET', $form );
 		$fields = array();
-		preg_match_all( '/name="([^"]+)" value="([^"]*)"/', $form, $m, PREG_SET_ORDER );
+		preg_match_all( '/<input(?=[^>]*\bname="([^"]+)")(?=[^>]*\bvalue="([^"]*)")[^>]*>/' /* Any attribute order: WP 7.2 kses sorts them. */, $form, $m, PREG_SET_ORDER );
 		foreach ( $m as $pair ) {
 			$fields[ $pair[1] ] = html_entity_decode( $pair[2] );
 		}
@@ -355,7 +355,7 @@ class Test_Sell_Content_Replay extends WP_UnitTestCase {
 		$opening = $this->balance();
 		$html    = $this->action->validate_content_for_sale( 'SECRET' );
 		$this->assertStringNotContainsString( 'SECRET', $html );
-		preg_match_all( '/name="([^"]+)" value="([^"]*)"/', $html, $m, PREG_SET_ORDER );
+		preg_match_all( '/<input(?=[^>]*\bname="([^"]+)")(?=[^>]*\bvalue="([^"]*)")[^>]*>/' /* Any attribute order: WP 7.2 kses sorts them. */, $html, $m, PREG_SET_ORDER );
 		$_POST = array();
 		foreach ( $m as $pair ) {
 			$_POST[ $pair[1] ] = html_entity_decode( $pair[2] );

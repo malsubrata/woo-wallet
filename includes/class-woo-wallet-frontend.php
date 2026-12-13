@@ -809,9 +809,23 @@ JS;
 			if ( ! $order ) {
 				return;
 			}
+			// The snapshot below is computed from the session cart, so it may only be taken for the
+			// order that cart just created. The Store API order-pay route fires this hook for an
+			// EXISTING order while an unrelated cart is loaded: no snapshot, no fee item; credit time
+			// recomputes the cashback from the order itself (1.7.6). Both signals: the route is
+			// recorded by remember_store_api_pay_order(), the query var is set by newer WooCommerce
+			// and only believed inside the Store API hook (on classic checkout it is customer input).
+			// ponytail: no has_cart_hash() check — the Store API hashes the cart total before
+			// payment-method fees settle, so it would also skip legitimate block checkouts.
+			$is_order_pay = $this->store_api_pay_order_id || ( doing_action( 'woocommerce_store_api_checkout_order_processed' ) && absint( get_query_var( 'order-pay' ) ) );
+			if ( $is_order_pay || ! WC()->cart ) {
+				return;
+			}
 			$cashback_amount = woo_wallet()->cashback->calculate_cashback();
 			if ( $cashback_amount && ! is_wallet_rechargeable_order( wc_get_order( $order->get_id() ) ) && is_user_logged_in() ) {
 				WOO_Wallet_Helper::update_order_meta_data( $order->get_id(), '_wallet_cashback', $cashback_amount );
+				// The currency it was computed in: credited as is only if that is the order's (1.7.6).
+				WOO_Wallet_Helper::update_order_meta_data( $order->get_id(), '_wallet_cashback_currency', Woo_Wallet_Cashback::get_cart_cashback_currency() );
 			}
 			$_coupon_cashback_amount = 0;
 			foreach ( WC()->cart->get_coupons() as $code => $coupon ) {
@@ -820,6 +834,20 @@ JS;
 				if ( 'yes' === $_is_coupon_cashback && is_user_logged_in() ) {
 					$_coupon_cashback_amount += WC()->cart->get_coupon_discount_amount( $code, WC()->cart->display_cart_ex_tax );
 				}
+			}
+			// A retried checkout reuses the order and keeps what the last attempt wrote (our fee line
+			// is not a cart fee, so WooCommerce sees no fee change). Drop it first: the line is
+			// replaced, never doubled, and goes away if the cashback coupon was swapped out.
+			$stale_fee = false;
+			foreach ( $order->get_fees() as $item_id => $item ) {
+				if ( $item->get_meta( '_wc_wallet_cashback_fee' ) ) {
+					$order->remove_item( $item_id );
+					$stale_fee = true;
+				}
+			}
+			if ( ! $_coupon_cashback_amount && ( $stale_fee || $order->get_meta( '_coupon_cashback_amount' ) ) ) {
+				$order->delete_meta_data( '_coupon_cashback_amount' );
+				$stale_fee ? $order->calculate_totals( false ) : $order->save(); // calculate_totals() saves.
 			}
 			if ( $_coupon_cashback_amount ) {
 				// Always snapshot the coupon cashback amount for the credit-time recompute fallback.

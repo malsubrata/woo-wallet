@@ -121,9 +121,6 @@ final class Woo_Wallet {
 		include_once WOO_WALLET_ABSPATH . 'includes/class-woo-wallet-signup-handler.php';
 		new Woo_Wallet_Signup_Handler();
 
-		// Pure constants + clock, no hooks: loaded everywhere so woo_wallet_pro_url() sees it.
-		include_once WOO_WALLET_ABSPATH . 'includes/admin/class-woo-wallet-pro-campaign.php';
-
 		if ( $this->is_request( 'admin' ) ) {
 			include_once WOO_WALLET_ABSPATH . 'includes/export/class-terawallet-csv-exporter.php';
 			include_once WOO_WALLET_ABSPATH . 'includes/class-woo-wallet-settings.php';
@@ -199,11 +196,24 @@ final class Woo_Wallet {
 		add_action( 'woocommerce_checkout_order_processed', array( $this->wallet, 'woocommerce_order_processed' ), 99 );
 		add_action( 'woocommerce_store_api_checkout_order_processed', array( $this->wallet, 'woocommerce_order_processed' ), 99 );
 
+		// Order-pay page: the two hooks above do not run there, and WooCommerce can have added
+		// the wallet fee to the order since they last did.
+		add_action( 'woocommerce_before_pay_action', array( $this->wallet, 'debit_partial_payment_before_order_pay' ) );
+
 		// Optional: debit partial payment only once the order reaches a paid status
 		// (when the `partial_payment_debit_on` setting is `payment_complete`).
 		foreach ( apply_filters( 'wallet_debit_partial_payment_status', array( 'processing', 'completed' ) ) as $status ) {
 			add_action( 'woocommerce_order_status_' . $status, array( $this->wallet, 'maybe_debit_partial_payment_on_status' ) );
 		}
+		// Hold a paid order whose wallet fee was not debited in full. The status filters keep it
+		// out of processing for payment_complete() and COD; the status hook is the fallback for
+		// other gateways, after the debit above (10) and before cashback (12).
+		add_filter( 'woocommerce_payment_complete_order_status', array( $this->wallet, 'hold_underpaid_partial_payment_status' ), 20, 3 );
+		add_filter( 'woocommerce_cod_process_payment_order_status', array( $this->wallet, 'hold_underpaid_partial_payment_status' ), 20, 2 );
+		foreach ( array( 'processing', 'completed' ) as $status ) {
+			add_action( 'woocommerce_order_status_' . $status, array( $this->wallet, 'verify_partial_payment_on_paid_status' ), 11, 3 );
+		}
+		add_action( 'woocommerce_order_status_on-hold', array( $this->wallet, 'note_undebited_partial_payment_on_hold' ) );
 
 		foreach ( WOO_Wallet_Helper::get_cashback_order_statuses() as $status ) {
 			add_action( 'woocommerce_order_status_' . $status, array( $this->wallet, 'wallet_cashback' ), 12 );

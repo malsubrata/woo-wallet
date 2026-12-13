@@ -161,6 +161,41 @@ class Test_Partial_Payment_Refund_Button extends WP_Ajax_UnitTestCase {
 	}
 
 	/**
+	 * Wallet share refunded with the button while the order is still unpaid (pending), then
+	 * the other gateway completes it: it would be processing without its wallet share. Held
+	 * for review instead, and nothing is debited again (1.7.6).
+	 */
+	public function test_refund_on_unpaid_order_then_payment_complete_is_held() {
+		$order             = $this->make_debited_order();
+		$_POST['order_id'] = $order->get_id();
+		$_POST['security'] = wp_create_nonce( 'order-item' );
+		$this->dispatch();
+		$this->assertEquals( 200.0, $this->balance() );
+
+		wc_get_order( $order->get_id() )->payment_complete( 'txn_m1' );
+
+		$this->assertSame( 'on-hold', WOO_Wallet_Helper::get_order_for_update( $order->get_id() )->get_status() );
+		$this->assertEquals( 200.0, $this->balance() );
+	}
+
+	/**
+	 * Control: the merchant refunds the wallet share of an order that is already paid
+	 * (processing). An automatic move to completed afterwards is not held.
+	 */
+	public function test_refund_on_paid_order_then_auto_complete_is_not_held() {
+		$order = $this->make_debited_order();
+		$order->update_status( 'processing' );
+		$_POST['order_id'] = $order->get_id();
+		$_POST['security'] = wp_create_nonce( 'order-item' );
+		$this->dispatch();
+		$this->assertEquals( 200.0, $this->balance() );
+
+		wc_get_order( $order->get_id() )->update_status( 'completed' );
+
+		$this->assertSame( 'completed', WOO_Wallet_Helper::get_order_for_update( $order->get_id() )->get_status() );
+	}
+
+	/**
 	 * The button reverses the stored base amount, not a fresh FX conversion.
 	 */
 	public function test_uses_stored_base_amount() {
@@ -192,5 +227,86 @@ class Test_Partial_Payment_Refund_Button extends WP_Ajax_UnitTestCase {
 		$this->dispatch();
 
 		$this->assertEquals( 160.0, $this->balance() ); // 100 + 80 * 75/100.
+	}
+
+	/**
+	 * Button after the wallet fee line was zeroed: returns the real debit, not 0 (1.7.6).
+	 */
+	public function test_returns_debited_amount_when_fee_line_zeroed() {
+		$order = $this->make_debited_order(); // balance 100.
+		foreach ( $order->get_items( 'fee' ) as $item ) {
+			$item->set_total( 0 );
+			$item->save();
+		}
+		$_POST['order_id'] = $order->get_id();
+		$_POST['security'] = wp_create_nonce( 'order-item' );
+
+		$response = $this->dispatch();
+
+		$this->assertTrue( $response['success'] );
+		$this->assertEquals( 200.0, $this->balance() );
+	}
+
+	/**
+	 * F8: a paid order in a custom status the store never registered as paid ("shipped").
+	 * Refunding its wallet share is the merchant's decision: not held when it completes.
+	 */
+	public function test_refund_in_custom_paid_status_is_not_held() {
+		$statuses = function ( $list ) {
+			return $list + array( 'wc-shipped' => 'Shipped' );
+		};
+		add_filter( 'wc_order_statuses', $statuses );
+		// Else admin_init takes a shop with only a custom-status order for a new one and switches order storage.
+		update_option( 'woocommerce_newly_installed', 'no' );
+		try {
+			$order = $this->make_debited_order();
+			// Physical goods: WooCommerce stamps the payment date at "processing" (this order has no products).
+			$processing = function () {
+				return 'processing';
+			};
+			add_filter( 'woocommerce_payment_complete_order_status', $processing );
+			$order->update_status( 'processing' );
+			remove_filter( 'woocommerce_payment_complete_order_status', $processing );
+			$this->assertNotNull( $order->get_date_paid() );
+			$order->update_status( 'shipped' );
+			$this->assertSame( 'shipped', wc_get_order( $order->get_id() )->get_status() );
+			$_POST['order_id'] = $order->get_id();
+			$_POST['security'] = wp_create_nonce( 'order-item' );
+			$this->dispatch();
+			$this->assertEquals( 200.0, $this->balance() );
+
+			wc_get_order( $order->get_id() )->update_status( 'completed' );
+
+			$this->assertSame( 'completed', WOO_Wallet_Helper::get_order_for_update( $order->get_id() )->get_status() );
+		} finally {
+			remove_filter( 'wc_order_statuses', $statuses );
+		}
+	}
+
+	/**
+	 * N6: an unpaid order in a custom status ("awaiting payment"). Its wallet share is
+	 * refunded, then the gateway collects only the rest: held, not completed short.
+	 */
+	public function test_refund_in_custom_unpaid_status_is_held() {
+		$statuses = function ( $list ) {
+			return $list + array( 'wc-awaiting' => 'Awaiting payment' );
+		};
+		add_filter( 'wc_order_statuses', $statuses );
+		update_option( 'woocommerce_newly_installed', 'no' ); // See the test above.
+		try {
+			$order = $this->make_debited_order();
+			$order->update_status( 'awaiting' );
+			$this->assertSame( 'awaiting', wc_get_order( $order->get_id() )->get_status() );
+			$_POST['order_id'] = $order->get_id();
+			$_POST['security'] = wp_create_nonce( 'order-item' );
+			$this->dispatch();
+			$this->assertEquals( 200.0, $this->balance() );
+
+			wc_get_order( $order->get_id() )->update_status( 'processing' );
+
+			$this->assertSame( 'on-hold', WOO_Wallet_Helper::get_order_for_update( $order->get_id() )->get_status() );
+		} finally {
+			remove_filter( 'wc_order_statuses', $statuses );
+		}
 	}
 }

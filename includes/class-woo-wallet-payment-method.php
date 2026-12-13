@@ -162,35 +162,58 @@ if ( class_exists( 'WC_Payment_Gateway' ) ) {
 		/**
 		 * Debit user wallet on WooCommerce payment complete.
 		 *
-		 * @param WC_Order $order_id order_id.
+		 * Serialized per order: WooCommerce does not lock the order-pay page, so a double
+		 * submit runs this twice at once. The second call waits, re-reads the order, sees
+		 * the debit the first one saved and takes nothing (1.7.6).
+		 *
+		 * @param int $order_id order_id.
 		 * @throws Exception WooCommerce expeptions.
 		 */
 		public function woocommerce_pre_payment_complete( $order_id ) {
+			global $wpdb;
 			$order = wc_get_order( $order_id );
-			if ( ! $order ) {
+			if ( ! $order || 'wallet' !== $order->get_payment_method( 'edit' ) ) {
 				return;
 			}
-			if ( 'wallet' === $order->get_payment_method( 'edit' ) && ! $order->get_transaction_id( 'edit' ) && $order->has_status( apply_filters( 'woocommerce_valid_order_statuses_for_payment_complete', array( 'on-hold', 'pending', 'failed', 'cancelled' ), $order ) ) ) {
-				$wallet_response = woo_wallet()->wallet->debit(
-					$order->get_customer_id( 'edit' ),
+			// Lock order: order first, then the user lock inside debit().
+			$lock_name    = 'woo_wallet_order_payment_' . $order->get_id();
+			$lock_timeout = (int) apply_filters( 'woo_wallet_db_lock_timeout', 5, $order->get_customer_id() );
+			$got_lock     = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $lock_name, $lock_timeout ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+			if ( '1' !== (string) $got_lock ) {
+				throw new Exception( esc_html__( 'Something went wrong with processing payment please try again.', 'woo-wallet' ) );
+			}
+			try {
+				$order = WOO_Wallet_Helper::get_order_for_update( $order_id );
+				if ( ! $order || 'wallet' !== $order->get_payment_method( 'edit' ) || woo_wallet()->wallet->is_order_debited( $order ) || ! $order->has_status( apply_filters( 'woocommerce_valid_order_statuses_for_payment_complete', array( 'on-hold', 'pending', 'failed', 'cancelled' ), $order ) ) ) {
+					return;
+				}
+				// Named, never 0: debit( 0 ) falls back to the last user the wallet object handled.
+				$payer_id        = woo_wallet()->wallet->get_order_payer_id( $order );
+				$wallet_response = ! $payer_id ? false : woo_wallet()->wallet->debit(
+					$payer_id,
 					$order->get_total( 'edit' ),
 					apply_filters( 'woo_wallet_order_payment_description', __( 'For order payment #', 'woo-wallet' ) . $order->get_order_number(), $order ),
 					array(
 						'category' => 'purchase',
 						'currency' => $order->get_currency(),
+						'order_id' => $order->get_order_number(),
 					)
 				);
 				if ( $wallet_response ) {
+					// Saved before the action: a listener that throws must not lose the proof of payment.
 					$order->set_transaction_id( $wallet_response );
-					do_action( 'woo_wallet_payment_processed', $order_id, $wallet_response );
 					$order->save();
+					update_wallet_transaction_meta( $wallet_response, '_order_payment_order_id', $order->get_id(), $payer_id );
 				} elseif ( ! woo_wallet()->wallet->accepts_currency( $order->get_currency( 'edit' ) ) ) {
 					$order->add_order_note( Woo_Wallet_Wallet::unpriceable_currency_message( $order->get_currency( 'edit' ) ) );
 					throw new Exception( esc_html__( 'Wallet payment is not available in this currency. Please choose another currency or payment method.', 'woo-wallet' ) );
 				} else {
 					throw new Exception( esc_html__( 'Something went wrong with processing payment please try again.', 'woo-wallet' ) );
 				}
+			} finally {
+				$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
 			}
+			do_action( 'woo_wallet_payment_processed', $order_id, $wallet_response );
 		}
 
 		/**

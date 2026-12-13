@@ -42,6 +42,9 @@
 
 #adminmenu #toplevel_page_woo-wallet .menu-icon-generic div.wp-menu-image::before {
 	font-family: woowallet !important;
+
+	/* WP 7.2 flex-centres this box; the settings page reset (border-box) would push the glyph down. */
+	box-sizing: content-box;
 	content: "\e900";
 }
 

@@ -3,7 +3,7 @@
  * Plugin Name: TeraWallet
  * Plugin URI: https://standalonetech.com/
  * Description: The leading wallet plugin for WooCommerce with partial payment, refunds, cashbacks and what not!
- * Version: 1.7.5
+ * Version: 1.7.6
  * Requires Plugins: woocommerce
  * Author: StandaloneTech
  * Author URI: https://standalonetech.com/
@@ -11,7 +11,7 @@
  * Domain Path: /languages/
  * License: GPLv3
  * Requires at least: 6.4
- * Tested up to: 7.1
+ * Tested up to: 7.2
  * Requires PHP: 7.4
  * WC requires at least: 7.2
  *
@@ -34,7 +34,7 @@ if ( ! defined( 'WOO_WALLET_ABSPATH' ) ) {
 
 // Define WOO_WALLET_PLUGIN_VERSION.
 if ( ! defined( 'WOO_WALLET_PLUGIN_VERSION' ) ) {
-	define( 'WOO_WALLET_PLUGIN_VERSION', '1.7.5' );
+	define( 'WOO_WALLET_PLUGIN_VERSION', '1.7.6' );
 }
 
 // Declare HPOS (custom order tables) compatibility.

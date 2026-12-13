@@ -3,8 +3,8 @@ Contributors: standalonetech, subratamal, moumitaadak
 Tags: woocommerce wallet, cashback, store credit, partial payment, digital wallet
 Requires PHP: 7.4
 Requires at least: 6.4
-Tested up to: 7.1
-Stable tag: 1.7.5
+Tested up to: 7.2
+Stable tag: 1.7.6
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -151,25 +151,26 @@ Nothing is sent unless the administrator ticks the consent box (unticked by defa
 
 == Changelog ==
 
-= v1.7.5 (November 19, 2026) =
-* Security - On multi-currency stores, wallet transfers can no longer exceed the customer's balance. Props to kta1kri (https://github.com/kta1kri) for responsible disclosure.
-* Security - Wallet credits, debits and transfers in a named currency with no known exchange rate are refused instead of counting as store currency, and transfer recipients never receive more than the sender pays.
-* Fix - Transfer minimum, maximum and fixed charge apply in the shopper's currency, and the transfer form shows the maximum in that currency.
-* Fix - Customers browsing in a lower-value currency are no longer refused a transfer their balance covers.
-* Fix - Vendor withdrawals (Dokan, WCFM, WCMp), admin transfers, the admin transactions API and the legacy wc/v3 wallet API always use your store currency.
-* Fix - Wallet payments, top-ups, cashback and refunds in a currency the store cannot price, even without a supported switcher, are refused with a notice or order note, not recorded 1:1.
-* Fix - Wallet amounts round to your store's decimals, so a 10.37 credit is no longer stored as 10.00.
-* Fix - The wallet is offered and accepted at checkout whenever the balance covers the order, such as a 10 KD balance on a 10 KD order.
-* Fix - Full and partial refunds of wallet-paid orders return exactly what was debited, even after the exchange rate changes.
-* Fix - Cashback reversals and refunds of orders placed on earlier versions never move more than the original amount.
-* Fix - Pay-to-view content is offered whenever the wallet covers the price, whatever currency the shopper browses in, and blocks with a custom id or a price such as 10.50 unlock after purchase.
-* Tweak - Developers: woo_wallet_transaction_recorded (transfers), woo_wallet_disallow_negative_transaction and woo_wallet_current_balance (checkout check) now receive store-currency amounts. woo_wallet_transfer_charge_amount gets a fixed charge in the transfer currency, and the public settings API returns transfer.max in the shopper's currency.
-* Tweak - Developers: new filter woo_wallet_ledger_decimals for stores whose wallet precision differs from their price decimals.
-* Tweak - TeraWallet Pro is now a single-site licence, with a Black Friday offer on TeraWallet's admin screens until December 1, 2026. The Pro link no longer sends a site identifier.
+= v1.7.6 (December 13, 2026) =
+* Security - Added checks that compare orders part-paid from the wallet with what the wallet actually paid. Props to Joost Grunwald for responsible disclosure.
+* Security - Fixed-amount cashback, the maximum cashback and the minimum cart amount follow your store-currency settings on multi-currency stores. Props to kta1kri (https://github.com/kta1kri) for responsible disclosure.
+* Security - Hardened how cashback is worked out when an order is paid.
+* Fix - Orders found to be paid without their wallet amount, such as when it was refunded before payment, go on hold for review. To accept one, change its status by hand.
+* Fix - If the wallet amount on an unpaid order is lowered after it was taken, payment stops and the customer is asked to cancel the order or contact the store.
+* Fix - When the wallet balance equals the order total, the wallet pays in full instead of leaving 0.01 to pay.
+* Fix - Fixed cases where top-ups, cashback and wallet payments could be recorded twice for the same order.
+* Fix - Guest orders paid from a wallet are charged once, and the wallet payment method confirms paid orders more reliably.
+* Fix - Retrying a failed payment in the block checkout no longer adds the coupon cashback amount to the order total again.
+* Fix - "Recalculate order cashback" keeps coupon cashback and does not adjust the wallet again when run twice, and later cancellations take back only the cashback the customer kept.
+* Fix - The {order_id} placeholder is filled in for wallet payments, refunds and cashback adjustments. Existing transactions are not changed.
+* Tweak - Orders whose cashback was recalculated before this update may be adjusted again if you recalculate them. Check the order's wallet transactions first.
+* Tweak - Removed the ended Black Friday offer from the admin screens.
+* Tweak - Tested with WordPress 7.2.
+* Tweak - Developers: woo_wallet_total_order_cashback_amount now includes recalculation adjustments, and woo_wallet_partial_payment_refunded can fire in more cases.
 
 [See changelog for all versions](https://raw.githubusercontent.com/malsubrata/woo-wallet/master/changelog.txt).
 
 == Upgrade Notice ==
 
-= 1.7.5 =
-Security: multi-currency wallet transfers can no longer exceed the balance. Without a supported currency switcher, wallet payments, top-ups and cashback in other currencies are now refused. Wallet precision filter: woo_wallet_ledger_decimals. Hook changes: see changelog.
+= 1.7.6 =
+Security: corrects cashback amounts on multi-currency stores and adds checks for orders part-paid from the wallet. Orders found to be paid without their wallet amount go on hold for review; change the status by hand to accept them.

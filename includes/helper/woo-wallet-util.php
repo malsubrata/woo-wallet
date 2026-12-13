@@ -107,10 +107,6 @@ if ( ! function_exists( 'woo_wallet_pro_url' ) ) {
 			'utm_campaign' => 'upgrade',
 			'utm_content'  => sanitize_key( $content ),
 		);
-		// One change tags every Pro link while the offer runs; a caller's own utm_campaign wins.
-		if ( class_exists( 'Woo_Wallet_Pro_Campaign' ) && Woo_Wallet_Pro_Campaign::is_active() ) {
-			$args['utm_campaign'] = Woo_Wallet_Pro_Campaign::UTM_CAMPAIGN;
-		}
 		$args = array_merge( $args, (array) $extra );
 
 		/**
@@ -331,6 +327,9 @@ if ( ! function_exists( 'get_woowallet_cart_total' ) ) {
 			);
 
 			$cart_total = wc()->cart->get_subtotal( 'edit' ) + $tax_total + wc()->cart->get_shipping_total( 'edit' ) - wc()->cart->get_discount_total() + get_woowallet_coupon_cashback_amount() + get_woo_wallet_cart_fee_total();
+			// Rounded like WC_Cart's own total: with "Round tax at subtotal level" the subtotal is
+			// unrounded (10.0044628 for a 10.00 cart), and callers compare this with a balance (1.7.6).
+			$cart_total = round( $cart_total, wc_get_price_decimals() );
 		}
 		return apply_filters( 'woowallet_cart_total', $cart_total );
 	}
@@ -345,9 +344,12 @@ if ( ! function_exists( 'is_enable_wallet_partial_payment' ) ) {
 	function is_enable_wallet_partial_payment() {
 		$is_enable  = false;
 		$cart_total = get_woowallet_cart_total();
+		// Strict `>`: a balance equal to the total pays in full via the wallet gateway; the
+		// partial path would gross the fee down by the tax rate and re-round a cent short
+		// (€10.00 at 21% left €0.01 for another gateway - 1.7.6).
 		// accepts_currency(): a currency the wallet cannot price would discount the cart and
 		// then have its debit refused (order on hold) - do not offer it (1.7.5).
-		if ( ! is_wallet_rechargeable_cart() && is_user_logged_in() && ! is_wallet_account_locked() && woo_wallet()->wallet->accepts_currency( get_woocommerce_currency() ) && ( ( ! is_null( wc()->session ) && wc()->session->get( 'partial_payment_amount', false ) ) || 'on' === woo_wallet()->settings_api->get_option( 'is_auto_deduct_for_partial_payment', '_wallet_settings_general' ) ) && $cart_total >= apply_filters( 'woo_wallet_partial_payment_amount', woo_wallet()->wallet->get_wallet_balance( get_current_user_id(), 'edit' ) ) ) {
+		if ( ! is_wallet_rechargeable_cart() && is_user_logged_in() && ! is_wallet_account_locked() && woo_wallet()->wallet->accepts_currency( get_woocommerce_currency() ) && ( ( ! is_null( wc()->session ) && wc()->session->get( 'partial_payment_amount', false ) ) || 'on' === woo_wallet()->settings_api->get_option( 'is_auto_deduct_for_partial_payment', '_wallet_settings_general' ) ) && $cart_total > apply_filters( 'woo_wallet_partial_payment_amount', woo_wallet()->wallet->get_wallet_balance( get_current_user_id(), 'edit' ) ) ) {
 			$is_enable = true;
 		}
 		/**
@@ -1566,10 +1568,11 @@ if ( ! function_exists( 'get_total_order_cashback_amount' ) ) {
 	/**
 	 * Get total cashback amount of an order.
 	 *
-	 * @param int $order_id order_id.
+	 * @param int           $order_id  order_id.
+	 * @param string[]|null $meta_keys Count only the rows listed in these order metas (1.7.6). Null: all, filtered.
 	 * @return float
 	 */
-	function get_total_order_cashback_amount( $order_id ) {
+	function get_total_order_cashback_amount( $order_id, $meta_keys = null ) {
 		$order                 = wc_get_order( $order_id );
 		$total_cashback_amount = 0;
 		if ( $order ) {
@@ -1577,7 +1580,8 @@ if ( ! function_exists( 'get_total_order_cashback_amount' ) ) {
 
 			// Coerce to array — supports both the legacy scalar (pre-1.6.1) and
 			// the new array-of-ids format introduced in 1.6.1 (R1).
-			foreach ( array( '_general_cashback_transaction_id', '_coupon_cashback_transaction_id' ) as $meta_key ) {
+			// Adjustment rows (Recalculate) count too, signed by type: a debit adjustment lowers the total (1.7.6).
+			foreach ( $meta_keys ?? array( '_general_cashback_transaction_id', '_coupon_cashback_transaction_id', '_cashback_adjustment_transaction_id' ) as $meta_key ) {
 				$val = $order->get_meta( $meta_key, true );
 				if ( is_array( $val ) ) {
 					foreach ( $val as $id ) {
@@ -1619,11 +1623,12 @@ if ( ! function_exists( 'get_total_order_cashback_amount' ) ) {
 				$manager        = class_exists( 'Woo_Wallet_Currency_Manager' ) ? Woo_Wallet_Currency_Manager::instance() : null;
 				foreach ( $rows as $row ) {
 					$row_currency           = isset( $row->currency ) && '' !== $row->currency ? strtoupper( $row->currency ) : $order_currency;
-					$total_cashback_amount += $manager ? (float) $manager->convert( $row->amount, $row_currency, $order_currency ) : (float) $row->amount;
+					$sign                   = isset( $row->type ) && 'debit' === $row->type ? -1 : 1;
+					$total_cashback_amount += $sign * ( $manager ? (float) $manager->convert( $row->amount, $row_currency, $order_currency ) : (float) $row->amount );
 				}
 			}
 		}
-		return apply_filters( 'woo_wallet_total_order_cashback_amount', $total_cashback_amount );
+		return null === $meta_keys ? apply_filters( 'woo_wallet_total_order_cashback_amount', $total_cashback_amount ) : $total_cashback_amount;
 	}
 }
 
