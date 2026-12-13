@@ -1039,5 +1039,266 @@ class Test_Partial_Payment_Resume extends WP_UnitTestCase {
 		$this->assertSame( 'on-hold', $this->status( $order->get_id() ) );
 		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.01 );
 	}
-}
 
+	/**
+	 * Currencies for the undebited-fee tests: code => [ wallet fee, base debit ].
+	 *
+	 * @return array
+	 */
+	public function undebited_currencies() {
+		return array(
+			'base'     => array( 'USD', 80.0, 80.0 ),
+			'stronger' => array( 'KWD', 30.58, 100.0 ),
+			'weaker'   => array( 'INR', 8300.0, 100.0 ),
+		);
+	}
+
+	/**
+	 * Run what WC_Form_Handler::pay_action() fires before it takes a payment.
+	 *
+	 * @param int $order_id order id.
+	 * @return int Error notices raised (any stops the payment).
+	 */
+	private function before_order_pay( $order_id ) {
+		wc_load_cart();
+		wc_clear_notices();
+		do_action( 'woocommerce_before_pay_action', wc_get_order( $order_id ) );
+		$errors = wc_notice_count( 'error' );
+		wc_clear_notices();
+		return $errors;
+	}
+
+	/**
+	 * A fee written on an order without the checkout hook, then paid: held, for
+	 * payment_complete(), COD and a gateway that sets the status itself.
+	 *
+	 * @dataProvider undebited_currencies
+	 * @param string $currency order currency.
+	 * @param float  $fee      wallet fee, order currency.
+	 */
+	public function test_undebited_fee_is_held_however_it_is_paid( $currency, $fee ) {
+		woo_wallet()->wallet->credit( $this->user_id, 200, 'seed', array( 'currency' => 'USD' ) );
+
+		$card = $this->make_order( $fee, $currency );
+		$card->payment_complete( 'ch_1' );
+		$this->assertSame( 'on-hold', $this->status( $card->get_id() ) );
+
+		$cod = $this->make_order( $fee, $currency );
+		$this->assertSame( 'on-hold', apply_filters( 'woocommerce_cod_process_payment_order_status', 'processing', $cod ) );
+
+		$direct = $this->make_order( $fee, $currency );
+		$direct->update_status( 'processing' );
+		$this->assertSame( 'on-hold', $this->status( $direct->get_id() ) );
+
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * Order-pay takes the wallet share first, once, in the order currency.
+	 *
+	 * @dataProvider undebited_currencies
+	 * @param string $currency order currency.
+	 * @param float  $fee      wallet fee, order currency.
+	 * @param float  $base     expected ledger debit.
+	 */
+	public function test_order_pay_debits_the_wallet_share_once( $currency, $fee, $base ) {
+		woo_wallet()->wallet->credit( $this->user_id, 200, 'seed', array( 'currency' => 'USD' ) );
+		// The shopper browses in another currency than the order's.
+		self::$active = 'USD' === $currency ? 'KWD' : 'USD';
+		$order        = $this->make_order( $fee, $currency );
+
+		$this->assertSame( 0, $this->before_order_pay( $order->get_id() ) );
+		$this->assertSame( 0, $this->before_order_pay( $order->get_id() ) ); // Declined card, second try.
+		wc_get_order( $order->get_id() )->payment_complete( 'ch_2' );
+
+		$this->assertEqualsWithDelta( 200.0 - $base, $this->raw(), 0.001 );
+		$this->assertSame( 2, $this->rows() );
+		$this->assertContains( $this->status( $order->get_id() ), array( 'processing', 'completed' ) );
+	}
+
+	/**
+	 * Order-pay stops before the gateway when the wallet cannot pay its share.
+	 *
+	 * @dataProvider undebited_currencies
+	 * @param string $currency order currency.
+	 * @param float  $fee      wallet fee, order currency.
+	 */
+	public function test_order_pay_is_stopped_when_the_wallet_share_is_refused( $currency, $fee ) {
+		woo_wallet()->wallet->credit( $this->user_id, 5, 'seed', array( 'currency' => 'USD' ) );
+		$order = $this->make_order( $fee, $currency );
+
+		$this->assertSame( 1, $this->before_order_pay( $order->get_id() ) );
+		$this->assertEqualsWithDelta( 5.0, $this->raw(), 0.001 );
+		$this->assertSame( 'on-hold', $this->status( $order->get_id() ) );
+	}
+
+	/**
+	 * A wallet fee WooCommerce itself adds to a pending order is debited on order-pay.
+	 */
+	public function test_store_api_checkout_get_then_order_pay_debits() {
+		wp_set_current_user( $this->user_id );
+		woo_wallet()->wallet->credit( $this->user_id, 80, 'seed' );
+		WC()->session  = null;
+		WC()->customer = null;
+		WC()->cart     = null;
+		WC()->initialize_session();
+		WC()->initialize_cart();
+		$product = new WC_Product_Simple();
+		$product->set_name( 'Undebited fee' );
+		$product->set_regular_price( 100 );
+		$product->set_virtual( true );
+		$product->save();
+		WC()->cart->empty_cart();
+		WC()->cart->add_to_cart( $product->get_id() );
+		WC()->cart->calculate_totals();
+		$order = ( new \Automattic\WooCommerce\StoreApi\Utilities\OrderController() )->create_order_from_cart();
+		$order->set_customer_id( $this->user_id );
+		$order->set_status( 'pending' );
+		$order->save();
+		$this->checkout( $order->get_id() );
+		WC()->session->set( 'store_api_draft_order', $order->get_id() );
+
+		update_wallet_partial_payment_session( 80 );
+		$request = new WP_REST_Request( 'GET', '/wc/store/v1/checkout' );
+		$request->set_header( 'Nonce', wp_create_nonce( 'wc_store_api' ) );
+		$this->assertSame( 200, rest_do_request( $request )->get_status() );
+		clean_post_cache( $order->get_id() );
+		// The premise: WooCommerce wrote the fee on the same order and nothing was debited.
+		$this->assertEqualsWithDelta( 80.0, get_order_partial_payment_amount( $order->get_id() ), 0.001 );
+		$this->assertEqualsWithDelta( 80.0, $this->raw(), 0.001 );
+
+		$this->assertSame( 0, $this->before_order_pay( $order->get_id() ) );
+		$order = wc_get_order( $order->get_id() );
+		$order->set_payment_method( 'bacs' ); // Chosen on the order-pay form.
+		$order->save();
+		$order->payment_complete( 'ch_3' );
+
+		$this->assertEqualsWithDelta( 0.0, $this->raw(), 0.001 );
+		$this->assertContains( $this->status( $order->get_id() ), array( 'processing', 'completed' ) );
+	}
+
+	/**
+	 * Debit lock busy: nothing taken, payment stopped, order still payable; if a gateway
+	 * completes it anyway it is held.
+	 */
+	public function test_debit_lock_timeout_stops_order_pay_and_is_held() {
+		woo_wallet()->wallet->credit( $this->user_id, 200, 'seed' );
+		$order = $this->make_order( 80 );
+		add_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+		$other = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		$this->assertSame( '1', (string) $other->get_var( $other->prepare( 'SELECT GET_LOCK(%s, 0)', 'woo_wallet_debit_partial_' . $order->get_id() ) ) );
+		try {
+			$this->assertSame( 1, $this->before_order_pay( $order->get_id() ) );
+			$this->assertSame( 'pending', $this->status( $order->get_id() ) );
+			$this->checkout( $order->get_id() );
+			wc_get_order( $order->get_id() )->payment_complete( 'ch_4' );
+		} finally {
+			$other->close();
+			remove_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+		}
+		$this->assertSame( 'on-hold', $this->status( $order->get_id() ) );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * Payment_complete mode takes the share at the paid status: never held before that, also
+	 * when the store debits on completed only.
+	 */
+	public function test_payment_complete_mode_is_not_held_before_its_debit() {
+		update_option( '_wallet_settings_general', array( 'partial_payment_debit_on' => 'payment_complete' ) );
+		woo_wallet()->wallet->credit( $this->user_id, 200, 'seed' );
+
+		$order = $this->make_order( 80 );
+		$this->assertSame( 0, $this->before_order_pay( $order->get_id() ) );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+		$this->assertSame( 'processing', apply_filters( 'woocommerce_cod_process_payment_order_status', 'processing', $order ) );
+		$order->payment_complete( 'ch_5' );
+		$this->assertContains( $this->status( $order->get_id() ), array( 'processing', 'completed' ) );
+		$this->assertEqualsWithDelta( 120.0, $this->raw(), 0.001 );
+
+		$on_completed = function () {
+			return array( 'completed' );
+		};
+		add_filter( 'wallet_debit_partial_payment_status', $on_completed );
+		$later = $this->make_order( 80 );
+		remove_action( 'woocommerce_order_status_processing', array( woo_wallet()->wallet, 'maybe_debit_partial_payment_on_status' ) );
+		$later->update_status( 'processing' );
+		$this->assertSame( 'processing', $this->status( $later->get_id() ) );
+		add_action( 'woocommerce_order_status_processing', array( woo_wallet()->wallet, 'maybe_debit_partial_payment_on_status' ) );
+		wc_get_order( $later->get_id() )->update_status( 'completed' );
+		remove_filter( 'wallet_debit_partial_payment_status', $on_completed );
+		$this->assertSame( 'completed', $this->status( $later->get_id() ) );
+		$this->assertEqualsWithDelta( 40.0, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * An order accepted before this check existed is not pulled back when it is completed,
+	 * and an admin can release a held one.
+	 */
+	public function test_undebited_fee_accepted_orders_and_manual_release() {
+		$accepted = $this->make_order( 80 );
+		$verify   = array( woo_wallet()->wallet, 'verify_partial_payment_on_paid_status' );
+		remove_action( 'woocommerce_order_status_processing', $verify, 11 );
+		$accepted->update_status( 'processing' );
+		add_action( 'woocommerce_order_status_processing', $verify, 11, 3 );
+		wc_get_order( $accepted->get_id() )->update_status( 'completed' );
+		$this->assertSame( 'completed', $this->status( $accepted->get_id() ) );
+
+		$held = $this->make_order( 80 );
+		$held->payment_complete( 'ch_6' );
+		$this->assertSame( 'on-hold', $this->status( $held->get_id() ) );
+		wc_get_order( $held->get_id() )->update_status( 'processing', '', true );
+		$this->assertSame( 'processing', $this->status( $held->get_id() ) );
+	}
+
+	/**
+	 * Wallet-amount warnings on an order.
+	 *
+	 * @param int $order_id order id.
+	 * @return int
+	 */
+	private function review_notes( $order_id ) {
+		$notes = wp_list_pluck( wc_get_order_notes( array( 'order_id' => $order_id ) ), 'content' );
+		return count( preg_grep( '/^The wallet amount on this order (was not fully paid|has not been taken)/', $notes ) );
+	}
+
+	/**
+	 * An undebited order going on-hold (bank transfer) tells the admin once; a held one is
+	 * not noted twice; a debited one is not noted.
+	 */
+	public function test_undebited_on_hold_order_is_noted_once() {
+		woo_wallet()->wallet->credit( $this->user_id, 200, 'seed' );
+		$bacs = $this->make_order( 80 );
+		$bacs->update_status( 'on-hold' );
+		$this->assertSame( 1, $this->review_notes( $bacs->get_id() ) );
+
+		$direct = $this->make_order( 80 );
+		$direct->update_status( 'processing' );
+		$this->assertSame( 'on-hold', $this->status( $direct->get_id() ) );
+		$this->assertSame( 1, $this->review_notes( $direct->get_id() ) );
+
+		$paid = $this->make_order( 80 );
+		$this->checkout( $paid->get_id() );
+		wc_get_order( $paid->get_id() )->update_status( 'on-hold' );
+		$this->assertSame( 0, $this->review_notes( $paid->get_id() ) );
+	}
+
+	/**
+	 * Fee changed after it was debited: order-pay returns the old debit and takes the new one.
+	 *
+	 * @dataProvider undebited_currencies
+	 * @param string $currency order currency.
+	 * @param float  $fee      wallet fee, order currency.
+	 * @param float  $base     its base value.
+	 */
+	public function test_order_pay_reconciles_a_changed_fee( $currency, $fee, $base ) {
+		woo_wallet()->wallet->credit( $this->user_id, 200, 'seed', array( 'currency' => 'USD' ) );
+		$order = $this->make_order( $fee / 2, $currency );
+		$this->checkout( $order->get_id() );
+		$this->assertEqualsWithDelta( 200.0 - $base / 2, $this->raw(), 0.001 );
+		$this->set_fee( $order->get_id(), $fee );
+
+		$this->assertSame( 0, $this->before_order_pay( $order->get_id() ) );
+		$this->assertEqualsWithDelta( 200.0 - $base, $this->raw(), 0.001 );
+	}
+}
