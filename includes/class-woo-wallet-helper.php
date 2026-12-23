@@ -166,12 +166,13 @@ class WOO_Wallet_Helper {
 	 * Format an amount for an order note in the ORDER's currency — not the
 	 * currency of whoever triggers the note (admin cookie, cron, webhook).
 	 *
-	 * @param float    $amount Amount in the order currency.
-	 * @param WC_Order $order  Order.
+	 * @param float    $amount   Amount in the order currency, or in $currency.
+	 * @param WC_Order $order    Order.
+	 * @param string   $currency Currency of $amount when it is not the order's (1.7.7), '' = order currency.
 	 * @return string
 	 */
-	public static function order_note_price( $amount, $order ): string {
-		return wc_price( $amount, woo_wallet_wc_price_args( $order->get_customer_id(), array( 'currency' => $order->get_currency() ) ) );
+	public static function order_note_price( $amount, $order, string $currency = '' ): string {
+		return wc_price( $amount, woo_wallet_wc_price_args( $order->get_customer_id(), array( 'currency' => $currency ? $currency : $order->get_currency() ) ) );
 	}
 
 	/**

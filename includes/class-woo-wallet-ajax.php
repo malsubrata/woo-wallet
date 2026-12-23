@@ -255,18 +255,20 @@ if ( ! class_exists( 'Woo_Wallet_Ajax' ) ) {
 					wp_send_json( $response );
 				}
 
-				// What the wallet actually paid, not the current fee line (1.7.6).
-				$partial_payment_amount = woo_wallet()->wallet->get_partial_payment_paid_amount( $order );
-				$already_refunded       = (float) $order->get_meta( '_woo_wallet_partial_refunded_total' );
-				$refund_gross           = max( 0.0, $partial_payment_amount - $already_refunded );
+				// What the wallet actually paid, not the current fee line (1.7.6), and not 0 once the
+				// order currency changed and the fee line went away (1.7.7).
+				$owed             = woo_wallet()->wallet->get_partial_payment_unrefunded( $order );
+				$already_refunded = (float) $order->get_meta( '_woo_wallet_partial_refunded_total' );
+				$refund_gross     = $owed['gross'];
 				if ( $refund_gross <= 0 ) {
+					woo_wallet()->wallet->note_unmatched_partial_payment( $order );
 					woo_wallet()->wallet->mark_partial_payment_refunded( $order );
 					$order->delete_meta_data( '_partial_pay_through_wallet_compleate' );
 					$order->save();
 					wp_send_json( $response );
 				}
 
-				$reversal = woo_wallet()->wallet->prepare_partial_payment_reversal( $order, $refund_gross, $partial_payment_amount );
+				$reversal = woo_wallet()->wallet->prepare_partial_payment_reversal( $order, $refund_gross, $owed['paid'], true );
 				if ( ! woo_wallet()->wallet->accepts_currency( $reversal['currency'] ) ) {
 					// Pre-1.6.4 order (no base meta) in a currency we cannot price: do not claim.
 					$order->add_order_note( Woo_Wallet_Wallet::unpriceable_currency_message( $reversal['currency'] ) );
@@ -292,7 +294,7 @@ if ( ! class_exists( 'Woo_Wallet_Ajax' ) ) {
 				if ( $transaction_id ) {
 					$response['success'] = true;
 					/* translators: wallet amount */
-					$order->add_order_note( sprintf( __( '%s refunded to customer wallet', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $refund_gross, $order ) ) );
+					$order->add_order_note( sprintf( __( '%s refunded to customer wallet', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $refund_gross, $order, $owed['currency'] ) ) );
 					WOO_Wallet_Helper::update_order_meta_data( $order, '_partial_payment_refund_id', $transaction_id );
 					do_action( 'woo_wallet_partial_order_refunded', $order_id, $transaction_id );
 				} else {

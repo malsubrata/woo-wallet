@@ -402,7 +402,23 @@ class TeraWallet_REST_Admin_Transactions_Controller extends TeraWallet_REST_Admi
 					if ( ! $ids ) {
 						return $this->error( 'terawallet_rest_bulk_invalid', __( 'ids are required.', 'woo-wallet' ), 400 );
 					}
+					// All or nothing (1.7.7): a debit whose money already went back cannot be deleted.
+					// Deleting the rest of the selection would split it from its refund, or give back
+					// other debits whose credits stay.
+					$blocked = array();
+					foreach ( array_unique( $ids ) as $id ) {
+						$refusal = woo_wallet()->wallet->get_delete_refusal( $id );
+						if ( $refusal ) {
+							$blocked[ $id ] = $refusal->get_error_message();
+						}
+					}
 					foreach ( $ids as $id ) {
+						if ( $blocked ) {
+							/* translators: %s: transaction ids */
+							$error     = $blocked[ $id ] ?? sprintf( __( 'Nothing was deleted: this selection contains transactions that cannot be deleted (%s). Remove them and their refunds from the selection, or use Delete log to clear a customer\'s whole history.', 'woo-wallet' ), implode( ', ', array_keys( $blocked ) ) );
+							$results[] = array( 'id' => $id, 'ok' => false, 'error' => $error );
+							continue;
+						}
 						$ok        = woo_wallet()->wallet->delete_transaction( $id, $force );
 						$results[] = array( 'id' => $id, 'ok' => ! is_wp_error( $ok ), 'error' => is_wp_error( $ok ) ? $ok->get_error_message() : null );
 					}
