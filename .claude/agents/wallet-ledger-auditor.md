@@ -68,9 +68,10 @@ against `transfer()`.
 
 **L3 — Raw SUM for the pre-debit check.** The authorisation read uses the raw
 `SUM(credit − debit)` query, **not** `apply_filters('woo_wallet_current_balance', …)`.
-Third-party balance filters mutate state via the post-commit `woo_wallet_transaction_recorded`
-hook, which fires after locks release; filtering inside the lock reintroduces the TOCTOU
-window this design exists to close. Flag any new code that "helpfully" routes the internal
+Third-party balance filters mutate state via the `woo_wallet_transaction_recorded` hook, which
+`recode_transaction()` fires inside the user lock but `transfer()` fires after releasing both;
+a filtered read inside the lock can therefore be stale on the transfer path, which reopens the
+TOCTOU window. Flag any new code that "helpfully" routes the internal
 check through the filter.
 
 **L4 — Transaction boundaries.** Every `START TRANSACTION` reaches exactly one `COMMIT` or

@@ -29,9 +29,9 @@ neither CI nor the agents cover:
 
 - New `terawallet/v1` REST controllers registered in BOTH
   `WooWallet_API::rest_api_includes()` and `TeraWallet_REST_Route_Registry::register_all()` —
-  partial registration means a route loads but is unprotected.
+  a controller missing from either one registers no routes, silently.
 - New webpack entries placed in the correct config (`wcBuildConfig` for Blocks-aware code,
-  `vanillaAssetsConfig` for plain admin/frontend JS).
+  `vanillaAssetsConfig` for plain admin/frontend JS, `blocksBuildConfig` for `src/blocks/`).
 - Anything in the diff that contradicts `CLAUDE.md` — if the code has drifted from the
   documented architecture, either the code or the doc is wrong. Say which.
 - Dead code, debug output, or commented-out blocks that should not ship.

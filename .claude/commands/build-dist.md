@@ -14,8 +14,8 @@ it can be run any time you need a fresh package.
 ## 1. Preconditions
 
 - Run `git rev-parse --abbrev-ref HEAD`. Packaging is normally done from `master` (the
-  released code). If you are NOT on `master`, do not stop — but WARN the user that `dist/`
-  will reflect the currently checked-out branch, and ask them to confirm that is intended.
+  released code). If you are NOT on `master`, STOP: tell the user `dist/` would reflect the
+  currently checked-out branch, and continue only if they confirm that is intended.
 - Confirm `.distignore` exists at the plugin root. If it is missing, STOP — it is the
   source of truth for what gets excluded from the package.
 
@@ -24,10 +24,11 @@ it can be run any time you need a fresh package.
 `build/` is gitignored but is the only thing WordPress loads at runtime, so it MUST be in
 the package and MUST be current.
 
-- Verify `build/` exists and is non-empty: `test -d build && [ -n "$(ls -A build)" ]`.
-- If it is missing or empty, run `npm run build` and confirm it compiles with no errors
-  (both webpack configs must report `compiled successfully`). Do NOT package an unbuilt or
-  stale plugin. If the build fails, STOP and report.
+- Run `npm run build` every time and confirm it compiles with no errors (all three webpack
+  configs must report `compiled successfully`). An existing `build/` can be left over from
+  another branch, and its presence does not show that it is current. If the build fails, STOP
+  and report.
+- Then verify `build/` is non-empty: `test -d build && [ -n "$(ls -A build)" ]`.
 
 ## 3. Stage dist/
 

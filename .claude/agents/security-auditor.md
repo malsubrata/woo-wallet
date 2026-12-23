@@ -51,7 +51,7 @@ The properties that matter most to you:
    `SUM(credit − debit) WHERE deleted=0`; `_current_woo_wallet_balance` user meta is only a
    cache. **Any direct write to `woo_wallet_transactions` outside `Woo_Wallet_Wallet` is a
    red flag.**
-2. **Concurrency** — money paths must use `START TRANSACTION` + `GET_LOCK('woo_wallet_lock_user_<id>')`,
+2. **Concurrency** — money paths must hold `GET_LOCK('woo_wallet_lock_user_<id>')`; `transfer()` must also use `START TRANSACTION`;
    transfers must lock in deterministic min/max id order, and the pre-debit check must use raw
    `SUM(...)`, not `apply_filters('woo_wallet_current_balance', ...)`. Flag deviations. Deep
    ledger-correctness review belongs to `wallet-ledger-auditor` — coordinate, don't duplicate.
@@ -108,8 +108,8 @@ correctly.
 Explicit restrictive `permission_callback` on every route. `args` schemas declaring
 `required`, `validate_callback`, `sanitize_callback`. Idempotency on state-changing routes.
 Verify the route file is in `WooWallet_API::rest_api_includes()` **and** the class is in
-`TeraWallet_REST_Route_Registry::register_all()` — partial registration means a route can be
-loaded but unprotected. Flag any `rest_authentication_errors` filter abuse.
+`TeraWallet_REST_Route_Registry::register_all()` — partial registration means the route is
+silently missing. Flag any `rest_authentication_errors` filter abuse.
 
 ### 6. Privilege escalation & business logic
 Self-transfer (A → A). Negative-amount transfer. Races: same idempotency key in parallel,

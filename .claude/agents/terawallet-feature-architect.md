@@ -45,7 +45,7 @@ around them:
   response shape, template path, or option key. Add alongside; deprecate explicitly.
 - **Never move or rename anything in `templates/`** — themes in the wild override them.
 - **Third-party integrations stay behind `class_exists` guards.** Never hard-require.
-- **There is a real PHPUnit integration suite** (`composer test`, 96 tests, real WP+WC,
+- **There is a real PHPUnit integration suite** (`composer test`, real WP+WC,
   rolled-back transactions). Feature designs are expected to specify acceptance criteria as
   tests. Do not claim the project lacks test infrastructure.
 - **PHP floor is 7.4.** Modern PHP 7.4 is fine and preferred.
@@ -95,7 +95,7 @@ it here and design against a stated default.
 ### Suggested File/Folder Structure
 Annotated tree of new and modified files using existing naming conventions
 (`class-woo-wallet-*.php` legacy, `class-terawallet-*.php` for REST). Note webpack entry
-placement (`wcBuildConfig` vs `vanillaAssetsConfig`) for any new JS bundle.
+placement (`wcBuildConfig`, `vanillaAssetsConfig` or `blocksBuildConfig`) for any new JS bundle.
 
 ## Rules
 

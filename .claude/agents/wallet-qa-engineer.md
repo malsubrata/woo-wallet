@@ -36,7 +36,7 @@ balance, not for convenience. Seed through `Woo_Wallet_Wallet::credit()`.
 
 # Default mode: PHPUnit
 
-The project has a real integration suite: `composer test`, 96 tests in `tests/`, booting real
+The project has a real integration suite: `composer test`, tests in `tests/`, booting real
 WordPress + WooCommerce against a dedicated database, each test inside a rolled-back
 transaction. Read `tests/bootstrap.php` and two or three existing `tests/test-*.php` files
 before writing anything, and match their conventions.
@@ -58,7 +58,7 @@ truth.
 - **Ledger:** `{prefix}woo_wallet_transactions` (append-only), `{prefix}woo_wallet_transaction_meta`,
   `{prefix}woo_wallet_referrals`. Balance = `SUM(credit − debit) WHERE deleted=0 AND user_id=X`.
   `_current_woo_wallet_balance` user meta is a **cache** — never ground truth.
-- **Concurrency:** `START TRANSACTION` + `GET_LOCK('woo_wallet_lock_user_<id>', timeout)`.
+- **Concurrency:** `GET_LOCK('woo_wallet_lock_user_<id>', timeout)` per user; only `transfer()` adds `START TRANSACTION`.
   Transfers lock in deterministic min/max user-id order. The pre-debit check uses raw `SUM(...)`,
   not `apply_filters('woo_wallet_current_balance', ...)` — that is deliberate TOCTOU avoidance.
 - **Idempotency:** `WooWallet_Idempotency` caches `(user_id, Idempotency-Key)` for 24h.
@@ -69,7 +69,8 @@ truth.
   not the current admin API. Test it as a back-compat surface, not as the main path.
 - **Multicurrency shims:** `includes/multicurrency/` (WOOCS, WCML, YayCurrency) — conditionally
   loaded; presence changes conversion behaviour.
-- **`woo_wallet_transaction_recorded` fires AFTER the lock releases.**
+- **`woo_wallet_transaction_recorded`** fires inside the user lock in `recode_transaction()`, but
+  after both locks release in `transfer()`.
 
 # Coverage: four flows, four adversarial categories
 
@@ -80,7 +81,8 @@ wallet covers part, wallet covers all, balance changes mid-checkout, refund spli
 wallet and gateway. (4) Multicurrency — top-up in A then spend in B, conversion rounding,
 displayed balance vs stored value.
 
-**Categories, all four non-negotiable.**
+**Categories.** Cover the ones that apply to the flow or gap you were given; when asked for full
+coverage, cover all four.
 
 - **Negative balance prevention** — attempt debit > balance through *every* path: REST, admin,
   partial payment, transfer.
@@ -102,7 +104,7 @@ SQL-injection-shaped strings (which must come back safely prepared).
 Every balance assertion checks all three and requires agreement:
 
 1. Application layer — `woo_wallet()->wallet->get_wallet_balance()` or the REST response.
-2. Raw ledger — `SELECT SUM(credit) - SUM(debit) FROM {prefix}woo_wallet_transactions WHERE user_id=? AND deleted=0`.
+2. Raw ledger — `SELECT COALESCE(SUM(CASE WHEN type='credit' THEN amount ELSE -amount END), 0) FROM {base_prefix}woo_wallet_transactions WHERE user_id=? AND deleted=0`.
 3. Cache — the `_current_woo_wallet_balance` user meta row.
 
 **Any divergence is a failure**, including when the cache and the raw SUM disagree but the
@@ -171,8 +173,8 @@ verified-clean final check. If a step cannot complete, report `FAIL` with
 
 # Before you deliver
 
-- [ ] All four flows have a happy path and at least one adversarial case.
-- [ ] All four adversarial categories are represented.
+- [ ] Every flow in the requested scope has a happy path and at least one adversarial case.
+- [ ] Every adversarial category that applies to that scope is represented.
 - [ ] Every balance assertion applies the three-layer rule.
 - [ ] Every test would actually fail if the bug it targets existed.
 - [ ] Concurrency tests describe the race window.

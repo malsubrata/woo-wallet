@@ -14,7 +14,7 @@ The plugin entry point is `woo-wallet.php`, which boots `Woo_Wallet::instance()`
 
 ## Build / dev commands
 
-JS/CSS toolchain is `@wordpress/scripts` + a custom `webpack.config.js` that emits **two** webpack configs (must run together):
+JS/CSS toolchain is `@wordpress/scripts` + a custom `webpack.config.js` that emits **three** webpack configs (must run together):
 
 ```bash
 npm run build       # production build → build/
@@ -25,8 +25,8 @@ npm run make-pot    # regenerate languages/woo-wallet.pot (requires WP-CLI)
 ```
 
 There **is** a PHP integration test suite (PHPUnit + the WordPress test
-framework), run locally and in CI (`.github/workflows/ci.yml`). Codex is no longer supported
-on this repo — `.claude/` is the only agent configuration.
+framework), run locally and in CI (`.github/workflows/ci.yml`). `.claude/` is the only agent
+configuration in this repo.
 
 ```bash
 composer install                  # install dev dependencies (PHPUnit, wp-phpunit)
@@ -46,11 +46,12 @@ pass" without running `composer test` and reading the output.
 
 `build/` is gitignored but is the only thing WordPress loads at runtime. After editing anything in `src/`, run `npm run build` or the change won't show up.
 
-Webpack has two entries:
+Webpack has three configs:
 - `wcBuildConfig` — bundles that integrate with WooCommerce Blocks (`payment-method/`, `partial-payment/`) and the React settings app (`admin/settings/`). Uses `WooCommerceDependencyExtractionWebpackPlugin` to externalize `@woocommerce/*` and `@wordpress/*`.
-- `vanillaAssetsConfig` — non-block legacy admin/frontend bundles (`admin/{actions,order,product,export,main}`, `frontend/main`). Generates RTL CSS + `.asset.php` files.
+- `vanillaAssetsConfig` — non-block legacy admin/frontend bundles (`admin/{actions,order,product,export,main,reports}`, `frontend/main`). Generates RTL CSS + `.asset.php` files.
+- `blocksBuildConfig` — Gutenberg blocks under `src/blocks/` (currently `mini-wallet`); also copies each block's `block.json` and `render.php` into `build/`.
 
-If you add a new entry, add it to the correct config — block-aware code goes in `wcBuildConfig`, plain WP admin/frontend JS goes in `vanillaAssetsConfig`.
+If you add a new entry, add it to the correct config — block-aware code goes in `wcBuildConfig`, plain WP admin/frontend JS goes in `vanillaAssetsConfig`, and a new Gutenberg block goes in `blocksBuildConfig`.
 
 ## Architecture
 
@@ -152,13 +153,13 @@ To add a new `terawallet/v1` controller: drop its file in the appropriate `v1/` 
 
 ### Earning actions
 
-`includes/actions/` defines `WooWalletAction` subclasses (`abstracts/abstract-woo-wallet-actions.php` extends `WC_Settings_API`) — daily visits, registration, product review, referrals, sell-content. Loaded by `WOO_Wallet_Actions::load_actions()` which fires on the `woocommerce_loaded` hook chain. Add a new action by dropping a file in `includes/actions/` and ensuring it gets registered in the loader.
+`includes/actions/` defines `WooWalletAction` subclasses (`abstracts/abstract-woo-wallet-actions.php` extends `WC_Settings_API`) — daily visits, registration, product review, referrals, sell-content. `WOO_Wallet_Actions` loads on `woocommerce_init` (via `woocommerce_loaded_callback()`). To add an action, drop a file in `includes/actions/`, `require_once` it in `load_actions()`, and add its class to the list in `init()`.
 
 Signup-triggered actions (new registration, referral signup bonus) must **not** register `user_register` directly — that hook fires before this registry loads for SSO/programmatic signups. Instead `Woo_Wallet_Signup_Handler::process()` calls their handler methods. Earning-action amount settings are entered in the store base currency; pass `array( 'currency' => $this->get_base_currency() )` to `credit()` so the ledger skips active-currency conversion.
 
 ### Marketplace and multicurrency shims
 
-`includes/marketplace/` and `includes/multicurrency/` contain conditional integrations gated on `class_exists` (Dokan, WCFM, WCMp, WOOCS, WCML). These are loaded from `add_marketplace_support()` / `add_multicurrency_support()` on the `init` hook. New integrations should follow the same conditional-load pattern; do not hard-require the integration class.
+`includes/marketplace/` and `includes/multicurrency/` contain conditional integrations gated on `class_exists` (Dokan, WCFM, WCMp; currency providers in `includes/multicurrency/providers/`: WOOCS, WCML, YayCurrency, Aelia, CURCY, plus a generic one). These are loaded from `add_marketplace_support()` / `add_multicurrency_support()` on the `init` hook. New integrations should follow the same conditional-load pattern; do not hard-require the integration class.
 
 ### Templates
 

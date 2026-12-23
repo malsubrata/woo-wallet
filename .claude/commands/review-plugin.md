@@ -71,7 +71,8 @@ Combine the reports into one list. Then do the work the agents cannot do for eac
   right. Do not pass the disagreement through to the user unresolved.
 - **Drop the noise.** Remove anything that is a style preference, a formatting nit, generic
   best-practice advice, a theoretical performance concern with no measurement, or a problem
-  that already existed and is untouched by this change. Say how many you dropped and why, in
+  that already existed and is untouched by this change, except money-path siblings reported
+  under L14. Say how many you dropped and why, in
   one line — visible pruning, not silent pruning.
 - **Sanity-check the high-severity ones yourself.** Open the cited `file:line` for every
   CRITICAL and HIGH. If the cited line does not support the claim, downgrade it to Low

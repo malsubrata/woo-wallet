@@ -55,7 +55,7 @@ Facts about this codebase you will need:
 (`$order->get_meta()`, `$order->update_meta_data()`, `$order->save()`, `wc_get_orders()`)
 rather than `get_post_meta()`, `update_post_meta()`, `WP_Query`, or direct `wp_posts` /
 `wp_postmeta` SQL? Any post-table assumption is a defect on an HPOS store. Also check
-whether the plugin declares `custom_order_table` compatibility via
+whether the plugin declares `custom_order_tables` compatibility via
 `\Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility()` on
 `before_woocommerce_init` — **if that declaration is absent, say so as a standing finding**,
 because it means WooCommerce shows the store owner an incompatibility warning regardless of
