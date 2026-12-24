@@ -493,8 +493,8 @@ class Test_Partial_Payment_Resume extends WP_UnitTestCase {
 	public function test_paid_status_holds_order_after_failed_checkout_debit() {
 		woo_wallet()->wallet->credit( $this->user_id, 10, 'seed' );
 		$order = $this->make_order( 50 );
-		$this->checkout( $order->get_id() );
-		$this->assertSame( 'on-hold', $this->status( $order->get_id() ) );
+		$this->assertNotSame( '', $this->checkout( $order->get_id() ) );
+		$this->assertSame( 'pending', $this->status( $order->get_id() ) );
 
 		wc_get_order( $order->get_id() )->update_status( 'processing' );
 
@@ -734,7 +734,8 @@ class Test_Partial_Payment_Resume extends WP_UnitTestCase {
 	public function test_held_order_is_not_stamped_paid_and_noted_once() {
 		woo_wallet()->wallet->credit( $this->user_id, 10, 'seed' );
 		$order = $this->make_order( 50 );
-		$this->checkout( $order->get_id() ); // Debit refused: on-hold.
+		$this->checkout( $order->get_id() ); // Debit refused: stays payable (1.7.7).
+		wc_get_order( $order->get_id() )->update_status( 'on-hold' ); // Offline gateway that ignored the stop.
 		$this->assertSame( 'on-hold', $this->status( $order->get_id() ) );
 		$this->assertNull( wc_get_order( $order->get_id() )->get_date_paid(), 'Nothing was paid.' );
 
@@ -1200,8 +1201,8 @@ class Test_Partial_Payment_Resume extends WP_UnitTestCase {
 
 		$this->assertSame( 1, $this->before_order_pay( $order->get_id() ) );
 		$this->assertEqualsWithDelta( 5.0, $this->raw(), 0.001 );
-		$this->assertSame( 'on-hold', $this->status( $order->get_id() ) );
-		$this->assertStringNotContainsString( 'try again', $this->last_notice ); // On-hold cannot be paid.
+		$this->assertSame( 'pending', $this->status( $order->get_id() ) );
+		$this->assertStringContainsString( 'try again', $this->last_notice ); // Still payable (1.7.7).
 	}
 
 	/**

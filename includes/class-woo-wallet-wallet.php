@@ -1546,18 +1546,116 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			} else {
 				WOO_Wallet_Helper::update_order_meta_data( $order, '_wallet_rechargeable_order', false );
 			}
-			// Update partial payment session.
-			update_wallet_partial_payment_session();
 
-			// The debit could not follow the changed fee: do not let the gateway charge a total that ignores it.
+			// The wallet share was not taken, or could not follow the changed fee: do not let the
+			// gateway charge a total that counts on it.
 			$state = $this->is_partial_payment_debited_on_paid_status() ? '' : $this->get_fresh_partial_payment_review_state( $order->get_id() );
-			if ( 0 === strpos( $state, 'debit:' ) ) {
+			if ( $this->does_review_state_stop_payment( $state ) ) {
 				$message = $this->get_partial_payment_stop_message( $state );
 				if ( doing_action( 'woocommerce_store_api_checkout_order_processed' ) ) {
 					throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException( 'woo_wallet_partial_payment_changed', esc_html( $message ), 400 );
 				}
 				throw new Exception( esc_html( $message ) );
 			}
+			$this->record_started_wallet_share( $order->get_id() );
+			// Update partial payment session. Kept when the payment is stopped: the customer still
+			// sees the wallet amount, and must not be charged the full total on the next click.
+			// Also kept while the share is still to be taken: a retry after a declined card must
+			// carry the same share, or the order is held. Cleared with the cart instead.
+			if ( ! $this->is_partial_payment_debited_on_paid_status() ) {
+				update_wallet_partial_payment_session();
+			}
+		}
+
+		/**
+		 * Forget the wallet amount chosen for a cart once that cart is emptied.
+		 *
+		 * @return void
+		 * @since 1.7.7
+		 */
+		public function clear_partial_payment_session(): void {
+			update_wallet_partial_payment_session();
+		}
+
+		/**
+		 * Does this review state stop a payment before the gateway is called?
+		 *
+		 * Not a share already refunded: that payment is accepted and then held.
+		 *
+		 * @param string $state from get_partial_payment_review_state().
+		 * @return bool
+		 * @since 1.7.7
+		 */
+		private function does_review_state_stop_payment( string $state ): bool {
+			return in_array( strtok( $state, ':' ), array( 'undebited', 'failed', 'debit' ), true );
+		}
+
+		/**
+		 * Record the wallet share a gateway payment is about to be opened with.
+		 *
+		 * That payment is for the total less this share and can complete after WooCommerce has
+		 * rebuilt the order without it, so get_partial_payment_review_state() compares the two.
+		 * One meta row per share, only ever added: a parallel checkout cannot overwrite a higher
+		 * one. The order id is in the value because order meta is copied to renewals and duplicates.
+		 *
+		 * @param int $order_id order id.
+		 * @return void
+		 * @since 1.7.7
+		 */
+		private function record_started_wallet_share( $order_id ): void {
+			$order = WOO_Wallet_Helper::get_order_for_update( $order_id );
+			if ( ! $order ) {
+				return;
+			}
+			wp_cache_delete( 'order-items-' . absint( $order_id ), 'orders' );
+			$share = (float) get_order_partial_payment_amount( $order_id );
+			$value = implode( '|', array( absint( $order_id ), strtoupper( $order->get_currency( 'edit' ) ), wc_format_decimal( $share ) ) );
+			if ( $share > 0 && ! in_array( $value, wp_list_pluck( $order->get_meta( '_woo_wallet_started_share', false ), 'value' ), true ) ) {
+				$order->add_meta_data( '_woo_wallet_started_share', $value );
+				$order->save_meta_data();
+			}
+		}
+
+		/**
+		 * The share of an earlier started payment that the order's wallet fee no longer covers.
+		 *
+		 * A share in another currency than the order's is never covered: at a drifted rate the two
+		 * cannot be compared, and the debit check treats a currency change the same way.
+		 *
+		 * @param WC_Order $order order.
+		 * @param float    $fee   wallet fee now on the order, in the order currency.
+		 * @return string "{amount} {currency}", or '' when every started share is covered.
+		 * @since 1.7.7
+		 */
+		private function get_uncovered_started_share( $order, float $fee ): string {
+			$highest = 0.0;
+			foreach ( $order->get_meta( '_woo_wallet_started_share', false ) as $meta ) {
+				$parts = explode( '|', (string) $meta->value );
+				if ( 3 !== count( $parts ) || absint( $parts[0] ) !== absint( $order->get_id() ) ) {
+					continue;
+				}
+				if ( strtoupper( $order->get_currency( 'edit' ) ) !== $parts[1] ) {
+					return $parts[2] . ' ' . $parts[1];
+				}
+				$highest = max( $highest, (float) $parts[2] );
+			}
+			return $highest > $fee + 1e-6 ? wc_format_decimal( $highest ) . ' ' . strtoupper( $order->get_currency( 'edit' ) ) : '';
+		}
+
+		/**
+		 * Note for an order held (or about to be accepted) in this review state.
+		 *
+		 * @param string $state from get_partial_payment_review_state().
+		 * @return string
+		 * @since 1.7.7
+		 */
+		private function get_partial_payment_hold_note( string $state ): string {
+			$parts = explode( ':', $state );
+			if ( 'short' === $parts[0] ) {
+				/* translators: %s: wallet amount and currency code, e.g. "80 USD" */
+				return sprintf( __( 'A payment for this order was started with %s to be paid from the wallet, but the wallet amount was lowered or removed afterwards. Check the amount received before you accept the order.', 'woo-wallet' ), $parts[1] );
+			}
+			return __( 'The wallet amount on this order was not fully paid from the wallet. Held for review.', 'woo-wallet' );
 		}
 
 		/**
@@ -1583,8 +1681,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			switch ( strtok( $state, ':' ) ) {
 				case 'debit':
 					return __( 'The wallet amount on this order changed after it was taken from your wallet, so no payment was made. Cancel this order from your account to get the wallet amount back, then order again, or contact us.', 'woo-wallet' );
-				case 'failed': // The order is on-hold, which cannot be paid again.
-					return __( 'The wallet amount on this order could not be taken from your wallet, so no payment was made. The order is on hold. Please contact us to complete it.', 'woo-wallet' );
+				case 'failed': // Still payable (1.7.7): retry, or drop the wallet amount.
+					return __( 'The wallet amount on this order could not be taken from your wallet, so no payment was made. Check your wallet balance and try again, or contact us.', 'woo-wallet' );
 				default: // Still payable: the wallet was busy.
 					return __( 'The wallet amount on this order could not be taken from your wallet, so no payment was made. Please try again or contact us.', 'woo-wallet' );
 			}
@@ -1634,16 +1732,21 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 * @since 1.7.6
 		 */
 		public function debit_partial_payment_before_order_pay( $order ) {
-			if ( ! $order instanceof WC_Order || $this->is_partial_payment_debited_on_paid_status() ) {
+			if ( ! $order instanceof WC_Order ) {
+				return;
+			}
+			if ( $this->is_partial_payment_debited_on_paid_status() ) {
+				$this->record_started_wallet_share( $order->get_id() );
 				return;
 			}
 			$this->debit_partial_payment_for_order( $order, true );
 
 			$state = $this->get_fresh_partial_payment_review_state( $order->get_id() );
-			// Not for a share already refunded: that payment is accepted and then held, as before.
-			if ( in_array( strtok( $state, ':' ), array( 'undebited', 'failed', 'debit' ), true ) ) {
+			if ( $this->does_review_state_stop_payment( $state ) ) {
 				wc_add_notice( $this->get_partial_payment_stop_message( $state ), 'error' );
+				return;
 			}
+			$this->record_started_wallet_share( $order->get_id() );
 		}
 
 		/**
@@ -1653,10 +1756,11 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 * payment-complete path (`maybe_debit_partial_payment_on_status`). Serialised by
 		 * a per-order `GET_LOCK` and guarded by the `_partial_pay_through_wallet_compleate`
 		 * meta so duplicate checkout calls or racing status webhooks cannot double-debit.
-		 * When the balance was spent before the debit (payment_complete mode) the order is
-		 * put on-hold and `woo_wallet_partial_payment_debit_failed` fires instead of
-		 * overdrafting the wallet. On success the base-currency amount actually debited is
-		 * stored on the order so refunds can reverse it without FX drift.
+		 * When the debit is refused, `woo_wallet_partial_payment_debit_failed` fires instead of
+		 * overdrafting the wallet: a paid order is put on-hold; at checkout and order-pay the
+		 * order stays payable and the caller stops the payment (1.7.7). On success the
+		 * base-currency amount actually debited is stored on the order so refunds can reverse
+		 * it without FX drift.
 		 *
 		 * Only the checkout path ($reconcile = true) may adjust an existing debit to a changed
 		 * fee: that is where WooCommerce resumes an order. A paid-status call never moves money
@@ -1766,16 +1870,23 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					// guest order, and blaming the customer's balance for those sends
 					// support down the wrong path.
 					if ( is_wallet_account_locked( $locked_order->get_customer_id() ) ) {
-						$fail_note = __( 'Wallet partial payment could not be debited (wallet is locked). Held for review. ', 'woo-wallet' );
+						$fail_note = __( 'Wallet partial payment could not be debited (wallet is locked).', 'woo-wallet' );
 					} elseif ( $this->get_wallet_balance( $locked_order->get_customer_id(), 'edit' ) < $partial_payment_amount ) {
-						$fail_note = __( 'Wallet partial payment could not be debited (insufficient balance). Held for review. ', 'woo-wallet' );
+						$fail_note = __( 'Wallet partial payment could not be debited (insufficient balance).', 'woo-wallet' );
 					} else {
-						$fail_note = __( 'Wallet partial payment could not be debited (the wallet refused the transaction). Held for review. ', 'woo-wallet' );
+						$fail_note = __( 'Wallet partial payment could not be debited (the wallet refused the transaction).', 'woo-wallet' );
 					}
 					// Read by verify_partial_payment_on_paid_status(): a gateway that moves the
 					// order to processing after this hook (COD) must not un-hold it.
 					$locked_order->update_meta_data( '_woo_wallet_partial_payment_debit_failed', 1 );
-					$locked_order->update_status( 'on-hold', $fail_note );
+					if ( $reconcile ) {
+						// Before the gateway: the caller stops the payment. Stays payable, because
+						// WooCommerce answers the next click on an on-hold order with "order received".
+						$locked_order->save();
+						$locked_order->add_order_note( $fail_note . ' ' . __( 'The payment was stopped.', 'woo-wallet' ) );
+					} else {
+						$locked_order->update_status( 'on-hold', $fail_note . ' ' . __( 'Held for review.', 'woo-wallet' ) . ' ' );
+					}
 					do_action( 'woo_wallet_partial_payment_debit_failed', $locked_order, $partial_payment_amount );
 				}
 			} finally {
@@ -1804,7 +1915,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 *    order (same comparison as reverse_stale_partial_payment_debit()); or
 		 *  - the debit was refused at checkout (`_woo_wallet_partial_payment_debit_failed`)
 		 *    and a wallet fee is still on the order; or
-		 *  - it carries a wallet fee and no debit was ever taken for it.
+		 *  - it carries a wallet fee and no debit was ever taken for it; or
+		 *  - a payment was started with a higher wallet share than the order has now (1.7.7).
 		 *
 		 * Only an admin's manual status change releases it (WooCommerce's `manual` flag:
 		 * order edit screen, list actions, bulk actions). That release is recorded against
@@ -1836,6 +1948,11 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			}
 			$state = $this->get_partial_payment_review_state( $fresh );
 			if ( '' === $state || $this->is_partial_payment_debit_still_due( $state, $fresh->get_status() ) ) {
+				// Accepted: a merchant's later edit of the wallet fee is not a lowered payment.
+				if ( $fresh->get_meta( '_woo_wallet_started_share' ) ) {
+					$fresh->delete_meta_data( '_woo_wallet_started_share' );
+					$fresh->save_meta_data();
+				}
 				return;
 			}
 			// Not being paid now, only moved on: accepted before 1.7.6 checked for a missing debit.
@@ -1853,7 +1970,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				return;
 			}
 			$target->update_meta_data( '_woo_wallet_partial_payment_review_noted', $state );
-			$target->update_status( 'on-hold', __( 'The wallet amount on this order was not fully paid from the wallet. Held for review.', 'woo-wallet' ) );
+			$target->update_status( 'on-hold', $this->get_partial_payment_hold_note( $state ) );
 		}
 
 		/**
@@ -1867,14 +1984,18 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 * @since 1.7.6
 		 */
 		public function note_undebited_partial_payment_on_hold( $order_id ) {
-			$order = $this->is_partial_payment_debited_on_paid_status() ? false : WOO_Wallet_Helper::get_order_for_update( $order_id );
+			$order = WOO_Wallet_Helper::get_order_for_update( $order_id );
 			$state = $order ? $this->get_partial_payment_review_state( $order ) : '';
-			if ( 0 !== strpos( $state, 'undebited:' ) || $order->get_meta( '_woo_wallet_partial_payment_review_noted' ) === $state ) {
+			$short = 0 === strpos( $state, 'short:' );
+			if ( ! $short && ( 0 !== strpos( $state, 'undebited:' ) || $this->is_partial_payment_debited_on_paid_status() ) ) {
+				return;
+			}
+			if ( $order->get_meta( '_woo_wallet_partial_payment_review_noted' ) === $state ) {
 				return;
 			}
 			$order->update_meta_data( '_woo_wallet_partial_payment_review_noted', $state );
 			$order->save_meta_data();
-			$order->add_order_note( __( 'The wallet amount on this order has not been taken from the wallet. Check it before you accept the payment.', 'woo-wallet' ) );
+			$order->add_order_note( $short ? $this->get_partial_payment_hold_note( $state ) : __( 'The wallet amount on this order has not been taken from the wallet. Check it before you accept the payment.', 'woo-wallet' ) );
 		}
 
 		/**
@@ -1918,7 +2039,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			if ( $fresh->get_meta( '_woo_wallet_partial_payment_review_noted' ) !== $state ) {
 				$fresh->update_meta_data( '_woo_wallet_partial_payment_review_noted', $state );
 				$fresh->save_meta_data();
-				$fresh->add_order_note( __( 'The wallet amount on this order was not fully paid from the wallet. Held for review.', 'woo-wallet' ) );
+				$fresh->add_order_note( $this->get_partial_payment_hold_note( $state ) );
 			}
 			return 'on-hold';
 		}
@@ -1966,6 +2087,14 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				// No debit: refused, or never attempted (WooCommerce added the fee outside the
 				// checkout hooks, or the debit lock timed out).
 				$state = ( $order->get_meta( '_woo_wallet_partial_payment_debit_failed' ) ? 'failed:' : 'undebited:' ) . wc_format_decimal( $fee );
+			}
+			// Nothing wrong with the fee now on the order (or its debit is simply not due yet), but a
+			// payment was started when it was higher and may be the one that pays the order (1.7.7).
+			if ( '' === $state || ( 0 === strpos( $state, 'undebited:' ) && $this->is_partial_payment_debited_on_paid_status() ) ) {
+				$started = $this->get_uncovered_started_share( $order, $fee );
+				if ( '' !== $started ) {
+					$state = 'short:' . $started . ':' . wc_format_decimal( $fee );
+				}
 			}
 			if ( '' !== $state && $order->get_meta( '_woo_wallet_partial_payment_review_released' ) === $state ) {
 				return ''; // Already reviewed and released for exactly this state.

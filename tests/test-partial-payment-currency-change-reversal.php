@@ -977,7 +977,13 @@ class Test_Partial_Payment_Currency_Change_Reversal extends WP_Ajax_UnitTestCase
 			return $timeout;
 		};
 		add_filter( 'woo_wallet_db_lock_timeout', $race, 10, 2 );
-		woo_wallet()->wallet->woocommerce_order_processed( wc_get_order( $id ) );
+		$stopped = false;
+		try {
+			woo_wallet()->wallet->woocommerce_order_processed( wc_get_order( $id ) );
+		} catch ( Exception $e ) {
+			$stopped = true;
+		}
+		$this->assertTrue( $stopped, 'The gateway is not called for a share that is not taken.' );
 		$this->assertFalse( has_filter( 'woo_wallet_db_lock_timeout', $race ), 'The race ran.' );
 
 		$this->assertLessThanOrEqual( 100.001, $this->raw(), 'Never more than the customer had.' );

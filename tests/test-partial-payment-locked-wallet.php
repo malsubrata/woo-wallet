@@ -112,7 +112,7 @@ class Test_Partial_Payment_Locked_Wallet extends WP_UnitTestCase {
 
 	/**
 	 * If a partial-payment fee somehow reaches order processing while locked,
-	 * the debit fails, balance is unchanged, and the order is held.
+	 * the debit fails, balance is unchanged, and the payment is stopped (1.7.7).
 	 */
 	public function test_partial_debit_fails_cleanly_when_locked() {
 		woo_wallet()->wallet->credit( $this->user_id, 700, 'seed' );
@@ -128,11 +128,17 @@ class Test_Partial_Payment_Locked_Wallet extends WP_UnitTestCase {
 		$order->add_item( $fee );
 		$order->save();
 
-		woo_wallet()->wallet->woocommerce_order_processed( $order );
+		$stopped = false;
+		try {
+			woo_wallet()->wallet->woocommerce_order_processed( $order );
+		} catch ( Exception $e ) {
+			$stopped = true;
+		}
 
+		$this->assertTrue( $stopped );
 		$this->assertEquals( 700.0, $this->balance() );
 		$fresh = wc_get_order( $order->get_id() );
 		$this->assertEmpty( $fresh->get_meta( '_partial_pay_through_wallet_compleate' ) );
-		$this->assertEquals( 'on-hold', $fresh->get_status() );
+		$this->assertEquals( 'pending', $fresh->get_status() );
 	}
 }
