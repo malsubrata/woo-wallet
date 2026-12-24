@@ -406,6 +406,99 @@ class Test_Partial_Payment_Started_Share extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Another request is changing the order (a checkout GET rebuilding its fees): no payment
+	 * starts, nothing is taken, in either debit mode.
+	 */
+	public function test_payment_does_not_start_while_another_request_holds_the_order() {
+		if ( ! method_exists( \Automattic\WooCommerce\StoreApi\Utilities\OrderController::class, 'lock_order' ) ) {
+			$this->markTestSkipped( 'WooCommerce without order locks.' );
+		}
+		add_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+		foreach ( array( 'order_created', 'payment_complete' ) as $mode ) {
+			update_option( '_wallet_settings_general', array( 'partial_payment_debit_on' => $mode ) );
+			foreach ( array( 'checkout', 'order_pay' ) as $route ) {
+				$id     = $this->make_order( 80 );
+				$prefix = ( new ReflectionClassConstant( \Automattic\WooCommerce\StoreApi\Utilities\OrderController::class, 'ORDER_LOCK_OPTION_PREFIX' ) )->getValue();
+				add_option( $prefix . $id, number_format( microtime( true ) + 60, 6, '.', '' ), '', false );
+				$this->assertNotSame( '', $this->start( $route, $id ), "$mode $route" );
+				$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+				delete_option( $prefix . $id );
+				$this->assertSame( '', $this->start( $route, $id ), "$mode $route retry" );
+				wc_get_order( $id )->update_status( 'cancelled' );
+				$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+			}
+		}
+		remove_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+	}
+
+	/**
+	 * Classic checkout refused: the last unit is free again, the order is resumed by the next
+	 * click, and the page is told to refresh its totals.
+	 */
+	public function test_refused_classic_checkout_releases_stock_and_can_be_retried() {
+		wc_load_cart();
+		update_option( 'woocommerce_manage_stock', 'yes' );
+		update_option( 'woocommerce_hold_stock_minutes', '60' );
+		$product = new WC_Product_Simple();
+		$product->set_name( 'Last one' );
+		$product->set_regular_price( 100 );
+		$product->set_manage_stock( true );
+		$product->set_stock_quantity( 1 );
+		$product->save();
+		$id    = $this->make_order( 300 ); // More than the balance: refused.
+		$order = wc_get_order( $id );
+		$order->add_product( $product, 1 );
+		$order->save();
+		wc_reserve_stock_for_order( $order );
+		$this->assertEquals( 1, wc_get_held_stock_quantity( $product ), 'Premise: the unit is held.' );
+
+		$this->assertNotSame( '', $this->start( 'checkout', $id ) );
+		$this->assertEquals( 0, wc_get_held_stock_quantity( $product ) );
+		$this->assertSame( $id, WC()->session->get( 'order_awaiting_payment' ) );
+		$this->assertTrue( isset( WC()->session->refresh_totals ) );
+		WC()->session->set( 'order_awaiting_payment', null );
+		unset( WC()->session->refresh_totals );
+	}
+
+	/**
+	 * Released or accepted once is not released for a later payment of the reopened order.
+	 */
+	public function test_reopened_order_is_checked_again() {
+		$this->debit_on_paid();
+		$id = $this->make_order( 80 );
+		$this->start( 'checkout', $id );
+		$this->set_fee( $id, 0 );
+		wc_get_order( $id )->payment_complete( 'ch_old' );
+		wc_get_order( $id )->update_status( 'processing', '', true ); // Admin release.
+		wc_get_order( $id )->update_status( 'pending', '', true );
+		$this->set_fee( $id, 80 );
+		$this->start( 'checkout', $id );
+		$this->set_fee( $id, 0 );
+		wc_get_order( $id )->payment_complete( 'ch_2' );
+		$this->assertSame( 'on-hold', $this->status( $id ) );
+
+		// Debit due at completed only: processing is not the end of it.
+		$completed = function () {
+			return array( 'completed' );
+		};
+		$debit     = array( woo_wallet()->wallet, 'maybe_debit_partial_payment_on_status' );
+		add_filter( 'wallet_debit_partial_payment_status', $completed );
+		remove_action( 'woocommerce_order_status_processing', $debit );
+		$id = $this->make_order( 80 );
+		$this->start( 'checkout', $id );
+		wc_get_order( $id )->update_status( 'processing' );
+		$this->assertSame( 'processing', $this->status( $id ) );
+		wc_get_order( $id )->update_status( 'pending', '', true );
+		$this->set_fee( $id, 0 );
+		wc_get_order( $id )->update_status( 'processing' );
+		$held = $this->status( $id );
+		add_action( 'woocommerce_order_status_processing', $debit );
+		remove_filter( 'wallet_debit_partial_payment_status', $completed );
+		$this->assertSame( 'on-hold', $held );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+	}
+
+	/**
 	 * Cart with a 100 USD product and a wallet share, for the real Store API routes.
 	 *
 	 * @param float $share wallet share.

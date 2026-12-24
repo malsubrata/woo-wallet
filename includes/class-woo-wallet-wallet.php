@@ -1535,6 +1535,9 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			if ( ! $order ) {
 				return;
 			}
+			if ( ! $this->lock_order_for_payment( $order->get_id() ) ) {
+				$this->stop_checkout( null, $this->get_partial_payment_stop_message( 'busy:' ) );
+			}
 			// Deduct partial payment amount at order placement, unless configured to
 			// wait until payment completes (handled by maybe_debit_partial_payment_on_status).
 			if ( ! $this->is_partial_payment_debited_on_paid_status() ) {
@@ -1551,19 +1554,78 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			// gateway charge a total that counts on it.
 			$state = $this->is_partial_payment_debited_on_paid_status() ? '' : $this->get_fresh_partial_payment_review_state( $order->get_id() );
 			if ( $this->does_review_state_stop_payment( $state ) ) {
-				$message = $this->get_partial_payment_stop_message( $state );
-				if ( doing_action( 'woocommerce_store_api_checkout_order_processed' ) ) {
-					throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException( 'woo_wallet_partial_payment_changed', esc_html( $message ), 400 );
-				}
-				throw new Exception( esc_html( $message ) );
+				$this->stop_checkout( $order, $this->get_partial_payment_stop_message( $state ) );
 			}
 			$this->record_started_wallet_share( $order->get_id() );
-			// Update partial payment session. Kept when the payment is stopped: the customer still
-			// sees the wallet amount, and must not be charged the full total on the next click.
+			// Update partial payment session. Kept when the payment is stopped, so the next click
+			// does not silently drop the wallet amount the customer chose.
 			// Also kept while the share is still to be taken: a retry after a declined card must
 			// carry the same share, or the order is held. Cleared with the cart instead.
 			if ( ! $this->is_partial_payment_debited_on_paid_status() ) {
 				update_wallet_partial_payment_session();
+			}
+		}
+
+		/**
+		 * Stop a checkout before the gateway is called.
+		 *
+		 * The Store API route gives back the stock and coupons it held when it is stopped; classic
+		 * checkout does not, and has not stored the order in the session yet, so the customer's
+		 * own next click would find the last unit taken.
+		 *
+		 * @param WC_Order|null $order   order, null = held by another request: leave it alone.
+		 * @param string        $message what to tell the customer.
+		 * @return void
+		 * @throws \Automattic\WooCommerce\StoreApi\Exceptions\RouteException On the Store API route.
+		 * @throws Exception On classic checkout.
+		 * @since 1.7.7
+		 */
+		private function stop_checkout( $order, string $message ): void {
+			if ( doing_action( 'woocommerce_store_api_checkout_order_processed' ) ) {
+				throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException( 'woo_wallet_partial_payment_changed', esc_html( $message ), 400 );
+			}
+			if ( $order ) {
+				wc_release_stock_for_order( $order->get_id() );
+				wc_release_coupons_for_order( $order->get_id() );
+			}
+			if ( $order && ! is_null( wc()->session ) ) {
+				wc()->session->set( 'order_awaiting_payment', $order->get_id() ); // Resumed by the next click.
+				wc()->session->set( 'refresh_totals', true ); // The wallet amount shown may be out of date.
+			}
+			throw new Exception( esc_html( $message ) );
+		}
+
+		/**
+		 * Keep other checkout requests off an order until this request ends.
+		 *
+		 * A parallel checkout GET could otherwise change the wallet fee after it was checked here
+		 * and before the gateway reads the total. This is WooCommerce's own order lock: checkout
+		 * takes it already, order-pay does not. Safe to repeat in one request.
+		 *
+		 * @param int $order_id order id.
+		 * @return bool False when another request holds the order.
+		 * @since 1.7.7
+		 */
+		private function lock_order_for_payment( $order_id ): bool {
+			$controller = '\Automattic\WooCommerce\StoreApi\Utilities\OrderController';
+			// ponytail: WooCommerce before 11.3 has no order lock; the race stays open there.
+			if ( ! is_callable( array( $controller, 'lock_order' ) ) ) {
+				return true;
+			}
+			return (bool) $controller::lock_order( absint( $order_id ), (int) apply_filters( 'woo_wallet_db_lock_timeout', 5, $order_id ) );
+		}
+
+		/**
+		 * Forget the wallet shares recorded by record_started_wallet_share().
+		 *
+		 * @param WC_Order $order fresh order.
+		 * @return void
+		 * @since 1.7.7
+		 */
+		private function forget_started_wallet_shares( $order ): void {
+			if ( $order->get_meta( '_woo_wallet_started_share' ) ) {
+				$order->delete_meta_data( '_woo_wallet_started_share' );
+				$order->save_meta_data();
 			}
 		}
 
@@ -1683,6 +1745,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					return __( 'The wallet amount on this order changed after it was taken from your wallet, so no payment was made. Cancel this order from your account to get the wallet amount back, then order again, or contact us.', 'woo-wallet' );
 				case 'failed': // Still payable (1.7.7): retry, or drop the wallet amount.
 					return __( 'The wallet amount on this order could not be taken from your wallet, so no payment was made. Check your wallet balance and try again, or contact us.', 'woo-wallet' );
+				case 'busy':
+					return __( 'This order is being updated by another request, so no payment was made. Please try again.', 'woo-wallet' );
 				default: // Still payable: the wallet was busy.
 					return __( 'The wallet amount on this order could not be taken from your wallet, so no payment was made. Please try again or contact us.', 'woo-wallet' );
 			}
@@ -1733,6 +1797,10 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 */
 		public function debit_partial_payment_before_order_pay( $order ) {
 			if ( ! $order instanceof WC_Order ) {
+				return;
+			}
+			if ( ! $this->lock_order_for_payment( $order->get_id() ) ) {
+				wc_add_notice( $this->get_partial_payment_stop_message( 'busy:' ), 'error' );
 				return;
 			}
 			if ( $this->is_partial_payment_debited_on_paid_status() ) {
@@ -1948,10 +2016,10 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			}
 			$state = $this->get_partial_payment_review_state( $fresh );
 			if ( '' === $state || $this->is_partial_payment_debit_still_due( $state, $fresh->get_status() ) ) {
-				// Accepted: a merchant's later edit of the wallet fee is not a lowered payment.
-				if ( $fresh->get_meta( '_woo_wallet_started_share' ) ) {
-					$fresh->delete_meta_data( '_woo_wallet_started_share' );
-					$fresh->save_meta_data();
+				// Accepted with its share covered: a merchant's later edit of the wallet fee is not a
+				// lowered payment. Kept while the share is still to be taken.
+				if ( '' === $state ) {
+					$this->forget_started_wallet_shares( $fresh );
 				}
 				return;
 			}
@@ -1964,7 +2032,12 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			$target = $order instanceof WC_Order && $order->get_id() === $fresh->get_id() ? $order : $fresh;
 			if ( $this->is_manual_status_change( $status_transition ) ) {
 				// An admin moved it on knowingly: record what they released, do not fight them.
-				$target->update_meta_data( '_woo_wallet_partial_payment_review_released', $state );
+				if ( 0 === strpos( $state, 'short:' ) ) {
+					// Released for the payments started so far; a later one is checked again.
+					$this->forget_started_wallet_shares( $fresh );
+				} else {
+					$target->update_meta_data( '_woo_wallet_partial_payment_review_released', $state );
+				}
 				$target->save();
 				$target->add_order_note( __( 'The wallet amount on this order was not fully paid from the wallet. Released by a manual status change.', 'woo-wallet' ) );
 				return;

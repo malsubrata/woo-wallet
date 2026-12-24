@@ -969,8 +969,8 @@ class Test_Partial_Payment_Currency_Change_Reversal extends WP_Ajax_UnitTestCase
 		$tx           = $this->marker( $id );
 		$calls        = 0;
 		$race         = function ( $timeout, $for = 0 ) use ( &$race, &$calls, $id, $tx ) {
-			// The retry asks twice with the order id: debit lock, then refund lock.
-			if ( (int) $for === $id && 2 === ++$calls ) {
+			// The retry asks three times with the order id: order lock, debit lock, refund lock.
+			if ( (int) $for === $id && 3 === ++$calls ) {
 				remove_filter( 'woo_wallet_db_lock_timeout', $race );
 				$this->assertTrue( woo_wallet()->wallet->delete_transaction( $tx ) );
 			}
@@ -1163,7 +1163,7 @@ class Test_Partial_Payment_Currency_Change_Reversal extends WP_Ajax_UnitTestCase
 		$id           = $this->debited_then_moved( $fee, $currency, $currency, $fee * 1.1 );
 		$calls        = 0;
 		$race         = function ( $timeout, $for = 0 ) use ( &$race, &$calls, $id ) {
-			if ( (int) $for === $id && 2 === ++$calls ) {
+			if ( (int) $for === $id && 3 === ++$calls ) {
 				remove_filter( 'woo_wallet_db_lock_timeout', $race );
 				$this->assertNotWPError( $this->purge_keep( 'soft' ) );
 			}
