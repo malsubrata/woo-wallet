@@ -1214,6 +1214,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				);
 				if ( $transaction_id ) {
 					WOO_Wallet_Helper::update_order_meta_data( $order, '_wc_wallet_purchase_credited', true, false );
+					// What a later refund is a share of, also once the order total was edited (1.7.7).
+					WOO_Wallet_Helper::update_order_meta_data( $order, '_wc_wallet_topup_paid_total', $order->get_total( 'edit' ), false );
 					WOO_Wallet_Helper::update_order_meta_data( $order, '_wallet_payment_transaction_id', $transaction_id );
 					update_wallet_transaction_meta( $transaction_id, '_wc_wallet_purchase_gateway_charge', $charge_amount, $order->get_customer_id() );
 					do_action( 'woo_wallet_credit_purchase_completed', $transaction_id, $order );
@@ -1254,7 +1256,9 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 * Works from the credit's ledger row (stored amount + currency), so the
 		 * reversal never re-converts at today's rate. A refund takes its share
 		 * (refund ÷ order total); a cancel, a Refunded status or the refund that
-		 * completes the order total takes whatever is left. What was handled is
+		 * completes the order total takes whatever is left. When the total was lowered
+		 * after the credit, the share is of the total that was paid, and only a cancel
+		 * takes more than was refunded (1.7.7). What was handled is
 		 * kept in `_wc_wallet_topup_reversed_amount` (debited) and
 		 * `_wc_wallet_topup_reversal_shortfall` (already spent, never retried),
 		 * so the same money is never taken twice. The wallet never goes below 0.
@@ -1296,7 +1300,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					return;
 				}
 				$customer_id = (int) $order->get_customer_id();
-				$credit      = $wpdb->get_row( $wpdb->prepare( "SELECT amount, currency FROM {$wpdb->base_prefix}woo_wallet_transactions WHERE transaction_id = %d AND user_id = %d AND type = 'credit' AND deleted = 0", absint( $order->get_meta( '_wallet_payment_transaction_id' ) ), $customer_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+				$credit      = $wpdb->get_row( $wpdb->prepare( "SELECT amount, currency, original_currency FROM {$wpdb->base_prefix}woo_wallet_transactions WHERE transaction_id = %d AND user_id = %d AND type = 'credit' AND deleted = 0", absint( $order->get_meta( '_wallet_payment_transaction_id' ) ), $customer_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
 				if ( ! $customer_id || ! $credit ) {
 					// Legacy order without the credit id, credit row deleted, or customer changed. Say so once.
 					if ( ! $order->get_meta( '_wc_wallet_topup_reversal_no_credit_noted' ) ) {
@@ -1329,10 +1333,18 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				if ( ! $take_all && $order_total <= 0 ) {
 					return; // A refund on a free top-up returns no money: nothing to share.
 				}
-				if ( $take_all ) {
+				// Total paid, when higher than the total now and in the same currency. Top-ups credited
+				// before 1.7.7 do not have it: their current total, as before.
+				$paid_total = $credit->original_currency === $order->get_currency( 'edit' ) ? (float) $order->get_meta( '_wc_wallet_topup_paid_total' ) : 0.0;
+				$paid_total = max( $order_total, $paid_total );
+				if ( $take_all && $order_total > 0 && $paid_total > $order_total + 1e-6 && ! $order->has_status( 'cancelled' ) ) {
+					// Refunded in full, but of a lowered total: the rest of what was paid did not go back.
+					$share = min( 1.0, max( $order_total, (float) $order->get_total_refunded() ) / $paid_total );
+					$due   = min( $left, max( 0.0, round( $credited * $share - $reversed - $shortfall, $decimals ) ) );
+				} elseif ( $take_all ) {
 					$due = $left;
 				} elseif ( $refund ) {
-					$due = min( $left, round( $credited * min( 1.0, abs( (float) $refund->get_amount() ) / $order_total ), $decimals ) );
+					$due = min( $left, round( $credited * min( 1.0, abs( (float) $refund->get_amount() ) / $paid_total ), $decimals ) );
 				} else {
 					return;
 				}
