@@ -199,6 +199,7 @@ final class Woo_Wallet {
 		add_action( 'woocommerce_cart_emptied', array( $this->wallet, 'clear_partial_payment_session' ) );
 		// Last: other plugins may still change the total in this hook.
 		add_action( 'woocommerce_after_calculate_totals', array( $this->wallet, 'drop_stale_cart_share' ), PHP_INT_MAX );
+		add_action( 'woocommerce_after_calculate_totals', array( $this->wallet, 'stop_risen_block_checkout' ), PHP_INT_MAX );
 		add_action( 'woocommerce_store_api_checkout_update_customer_from_request', array( $this->wallet, 'resume_cart_share_order' ), 10, 2 );
 
 		// Order-pay page: the two hooks above do not run there, and WooCommerce can have added

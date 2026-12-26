@@ -7,6 +7,13 @@ if ( ! defined( 'ABSPATH' ) ) {
 if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 
 	class Woo_Wallet_Wallet {
+
+		/**
+		 * Cart total before a block checkout click recalculates it; null = nothing to compare.
+		 *
+		 * @var float|null
+		 */
+		private $displayed_total = null;
 		/**
 		 * WordPress user ID.
 		 *
@@ -1671,12 +1678,20 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 * @since 1.7.7
 		 */
 		public function resume_cart_share_order( $customer, $request ): void {
-			$share = $request['id'] ? null : $this->get_applied_cart_share(); // With an id: order-pay.
+			$this->displayed_total = null;
+			if ( $request['id'] ) { // Order-pay: not this cart.
+				return;
+			}
+			if ( '' === (string) ( $request['expected_total'] ?? '' ) && wc()->session->get( 'woo_wallet_cart_share' ) ) {
+				$this->displayed_total = (float) wc()->cart->get_total( 'edit' );
+			}
+			$share = $this->get_applied_cart_share();
 			if ( ! $share || absint( wc()->session->get( 'store_api_draft_order' ) ) === $share['order_id'] ) {
 				return;
 			}
 			// Read again under the lock: a classic click still running may just have paid it.
 			if ( ! $this->lock_order_for_payment( $share['order_id'] ) || ! WOO_Wallet_Helper::get_order_for_update( $share['order_id'] ) || ! $this->get_applied_cart_share() ) {
+				$this->displayed_total = null; // WooCommerce calculates the cart for the error response: do not stop that.
 				throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException( 'woo_wallet_partial_payment_changed', esc_html( $this->get_partial_payment_stop_message( 'busy:' ) ), 409 );
 			}
 			wc()->session->set( 'store_api_draft_order', $share['order_id'] );
@@ -1700,6 +1715,28 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			}
 			$this->clear_partial_payment_session();
 			$cart->calculate_totals();
+		}
+
+		/**
+		 * Stop a block checkout click whose total rose because the cart share was dropped in it.
+		 *
+		 * WooCommerce does this itself when the client sends the total it displayed; express pay
+		 * may not. The next click pays what is now shown.
+		 *
+		 * @param WC_Cart $cart cart whose totals were just calculated.
+		 * @return void
+		 * @throws \Automattic\WooCommerce\StoreApi\Exceptions\RouteException When the total rose.
+		 * @since 1.7.7
+		 */
+		public function stop_risen_block_checkout( $cart ): void {
+			if ( null === $this->displayed_total || wc()->cart !== $cart ) {
+				return;
+			}
+			$displayed             = $this->displayed_total;
+			$this->displayed_total = null; // Only the calculation right after the click.
+			if ( ! wc()->session->get( 'woo_wallet_cart_share' ) && (float) $cart->get_total( 'edit' ) > $displayed + 1e-6 ) {
+				throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException( 'woo_wallet_partial_payment_changed', esc_html__( 'The order total changed because the wallet amount no longer applies, so no payment was made. Please review the updated total and place your order again.', 'woo-wallet' ), 409 );
+			}
 		}
 
 		/**

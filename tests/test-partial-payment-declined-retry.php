@@ -236,8 +236,10 @@ class Test_Partial_Payment_Declined_Retry extends WP_UnitTestCase {
 	 *
 	 * @param string $route    classic|store_api.
 	 * @param string $postcode billing postcode.
+	 * @param string $expected Store API: total the client displayed, minor units ('' = not sent).
+	 * @return array Store API response data.
 	 */
-	private function place_order( $route, $postcode = '90210' ) {
+	private function place_order( $route, $postcode = '90210', $expected = '' ) {
 		$address = array(
 			'first_name' => 'A',
 			'last_name'  => 'B',
@@ -258,7 +260,10 @@ class Test_Partial_Payment_Declined_Retry extends WP_UnitTestCase {
 					'billing_address' => $address,
 				)
 			);
-			rest_do_request( $request );
+			if ( '' !== $expected ) {
+				$request->set_param( 'expected_total', $expected );
+			}
+			$data = (array) rest_do_request( $request )->get_data();
 		} else {
 			$_POST = array( 'payment_method' => 'cheque' );
 			foreach ( $address as $key => $value ) {
@@ -269,6 +274,7 @@ class Test_Partial_Payment_Declined_Retry extends WP_UnitTestCase {
 			WC()->checkout()->process_checkout();
 		}
 		wc_clear_notices();
+		return $data ?? array();
 	}
 
 	/**
@@ -400,8 +406,8 @@ class Test_Partial_Payment_Declined_Retry extends WP_UnitTestCase {
 			$this->place_order( $route );
 			$this->place_order( $route, '90001' );
 			$this->place_order( $route, '90001' );
-			$next = 'classic' === $route ? $price - 80.0 : $price;
-			$this->assertSame( array( $price - 80.0, $next, $next ), self::$charged );
+			// Block: the first click with the new address is stopped, see the next test.
+			$this->assertSame( 'classic' === $route ? array( $price - 80.0, $price - 80.0, $price - 80.0 ) : array( $price - 80.0, $price ), self::$charged );
 			$this->assertEqualsWithDelta( $balance - 80.0, $this->raw(), 0.01, 'Taken once.' );
 			$this->assertCount( 'classic' === $route ? 1 : 2, $this->orders() );
 		}
@@ -554,7 +560,8 @@ class Test_Partial_Payment_Declined_Retry extends WP_UnitTestCase {
 		$this->place_order( $first );
 		$this->place_order( $second, $postcode );
 		$this->place_order( $second, $postcode );
-		$this->assertSame( array( $price - 80.0, $charge, $charge ), self::$charged );
+		// New address: the first click is stopped instead of charging more than was shown.
+		$this->assertSame( $charge === $price ? array( $price - 80.0, $charge ) : array( $price - 80.0, $charge, $charge ), self::$charged );
 		$this->assertEqualsWithDelta( $balance - 80.0, $this->raw(), 0.01, 'Taken once.' );
 		$this->assertCount( $charge === $price ? 2 : 1, $this->orders() );
 	}
@@ -601,12 +608,72 @@ class Test_Partial_Payment_Declined_Retry extends WP_UnitTestCase {
 				return 0;
 			};
 			add_filter( 'woo_wallet_db_lock_timeout', $during, 10, 2 );
-			$this->place_order( 'store_api' );
+			// As in a real request: no totals yet, so WooCommerce calculates them for its error response.
+			$done = $GLOBALS['wp_actions']['woocommerce_after_calculate_totals'];
+			unset( $GLOBALS['wp_actions']['woocommerce_after_calculate_totals'] );
+			$data = $this->place_order( 'store_api', '90001' );
+			$GLOBALS['wp_actions']['woocommerce_after_calculate_totals'] = $done; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited
 			remove_filter( 'woo_wallet_db_lock_timeout', $during, 10 );
+			$this->assertSame( 'woo_wallet_partial_payment_changed', $data['code'] ?? '', $case );
+			$this->assertStringContainsString( 'another request', $data['message'], $case );
+			$this->assertSame( 'paid' === $case ? '20000' : '12000', ( (array) $data['data']['cart']['totals'] )['total_price'], "$case: the response shows the new total." );
 
 			$this->assertSame( array( 120.0 ), self::$charged, $case );
 			$this->assertEqualsWithDelta( 80.0, $this->raw(), 0.01, $case );
 			$this->assertCount( 1, $this->orders(), $case );
 		}
+	}
+
+	/**
+	 * The share is dropped inside the click (address changed, or the first order cancelled while
+	 * the page was open): the card is never asked for more than the customer was shown.
+	 *
+	 * @dataProvider rises
+	 * @param string $first    first route.
+	 * @param string $change   address|cancel.
+	 * @param string $expected displayed total sent by the client, or ''.
+	 * @param string $code     expected error code.
+	 * @param string $currency active currency.
+	 */
+	public function test_block_click_never_charges_more_than_shown( $first, $change, $expected, $code, $currency = 'USD' ) {
+		self::$active = $currency;
+		$rate         = self::$rates[ $currency ];
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		update_option( 'woocommerce_tax_based_on', 'billing' );
+		$this->open_cart( 80.0, 80.0 * $rate, 100.0 * $rate );
+		$this->place_order( $first );
+		WC()->cart->calculate_totals();
+		$this->assertEqualsWithDelta( 20.0 * $rate, (float) WC()->cart->get_total( 'edit' ), 0.01, 'Shown.' );
+		if ( 'cancel' === $change ) {
+			$this->orders()[0]->update_status( 'cancelled' );
+		}
+		$postcode = 'address' === $change ? '90001' : '90210';
+		$data     = $this->place_order( 'store_api', $postcode, $expected );
+		$this->assertSame( $code, $data['code'] ?? '' );
+		$this->assertEqualsWithDelta( array( 20.0 * $rate ), self::$charged, 0.01, 'Stopped.' );
+		$this->assertCount( 1, $this->orders(), 'No order left behind.' );
+		$this->assertEqualsWithDelta( 100.0 * $rate, (float) WC()->cart->get_total( 'edit' ), 0.01, 'Now shown.' );
+
+		$this->place_order( 'store_api', $postcode, '' === $expected ? '' : '10000' );
+		$this->assertEqualsWithDelta( array( 20.0 * $rate, 100.0 * $rate ), self::$charged, 0.01, 'The next click goes through.' );
+		$this->assertEqualsWithDelta( 'cancel' === $change ? 80.0 : 0.0, $this->raw(), 0.01 );
+	}
+
+	/**
+	 * First route, change, displayed total sent, error.
+	 *
+	 * @return array
+	 */
+	public function rises() {
+		$cases = array();
+		foreach ( array( 'classic', 'store_api' ) as $first ) {
+			foreach ( array( 'address', 'cancel' ) as $change ) {
+				$cases[ "$first, $change, total not sent" ] = array( $first, $change, '', 'woo_wallet_partial_payment_changed' );
+				$cases[ "$first, $change, total sent" ]     = array( $first, $change, '2000', 'woocommerce_rest_checkout_total_mismatch' );
+			}
+			$cases[ "$first, stronger currency" ] = array( $first, 'address', '', 'woo_wallet_partial_payment_changed', 'KWD' );
+			$cases[ "$first, weaker currency" ]   = array( $first, 'address', '', 'woo_wallet_partial_payment_changed', 'INR' );
+		}
+		return $cases;
 	}
 }
