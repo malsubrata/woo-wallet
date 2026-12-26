@@ -2660,6 +2660,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					);
 				} catch ( \Throwable $e ) {
 					if ( $recorded ) {
+						$this->mark_partial_payment_debit_returned( $transaction_id, (int) $debit->user_id );
 						// Reversed: the order must not point at that debit again (a cancel would
 						// refund it twice). Its fee is now unpaid, so hold it as a failed debit.
 						$locked_order->update_meta_data( '_woo_wallet_partial_payment_debit_failed', 1 );
@@ -2679,6 +2680,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					$restore(); // Credit refused (e.g. locked wallet).
 					return false;
 				}
+				$this->mark_partial_payment_debit_returned( $transaction_id, (int) $debit->user_id );
 
 				/**
 				 * The order's wallet payment was returned because its fee changed on a resumed
@@ -2762,7 +2764,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 *
 		 * Partial payment: every path that returns the whole debit takes the order's marker off
 		 * it first. Full payment: refund_order_to_wallet()'s counters. When the order no longer
-		 * exists only the counter on the payment tells. Call inside the order's refund lock.
+		 * exists only what is kept on the payment itself tells. Call inside the order's refund lock.
 		 *
 		 * @param array $payment        find_order_of_debit().
 		 * @param int   $transaction_id live debit.
@@ -2784,11 +2786,12 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				$row = absint( $order->get_transaction_id( 'edit' ) ) === $transaction_id && (float) $order->get_total( 'edit' ) > 0 ? get_wallet_transaction( $transaction_id ) : null;
 				return $row && $this->wallet_refund_share( $order, $row, 0.0 )['done_base'] > 0;
 			}
-			return $order && (
-				absint( $order->get_meta( '_partial_pay_through_wallet_compleate' ) ) !== $transaction_id
+			if ( ! $order ) {
+				return (bool) get_wallet_transaction_meta( $transaction_id, '_partial_payment_returned' );
+			}
+			return absint( $order->get_meta( '_partial_pay_through_wallet_compleate' ) ) !== $transaction_id
 				|| (float) $order->get_meta( '_woo_wallet_partial_refunded_total' ) > 0
-				|| (float) $order->get_meta( '_woo_wallet_partial_refunded_base_total' ) > 0
-			);
+				|| (float) $order->get_meta( '_woo_wallet_partial_refunded_base_total' ) > 0;
 		}
 
 		/**
@@ -2849,6 +2852,23 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		private function partial_payment_debit_is_deleted( $order ): bool {
 			$transaction_id = absint( $order->get_meta( '_partial_pay_through_wallet_compleate' ) );
 			return $transaction_id && absint( $order->get_meta( '_woo_wallet_partial_debit_deleted' ) ) === $transaction_id;
+		}
+
+		/**
+		 * Record on a partial-payment debit that some of it goes back to the wallet.
+		 *
+		 * The order's own meta tells the same, until the order is deleted: then only this stops
+		 * delete_transaction() from giving the money back a second time.
+		 *
+		 * @param int $transaction_id Debit.
+		 * @param int $user_id        Its customer.
+		 * @return void
+		 * @since 1.7.7
+		 */
+		private function mark_partial_payment_debit_returned( int $transaction_id, int $user_id ): void {
+			if ( $transaction_id && ! get_wallet_transaction_meta( $transaction_id, '_partial_payment_returned' ) ) {
+				update_wallet_transaction_meta( $transaction_id, '_partial_payment_returned', 1, $user_id );
+			}
 		}
 
 		/**
@@ -3046,7 +3066,11 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		public function prepare_partial_payment_reversal( $order, float $refund_gross, float $partial_payment_amount, ?bool $final = null ): array {
 			$base_amount   = (float) $order->get_meta( '_partial_payment_base_amount' );
 			$base_currency = (string) $order->get_meta( '_partial_payment_base_currency' );
+			$debit_id      = absint( $order->get_meta( '_partial_pay_through_wallet_compleate' ) );
 			if ( $base_amount <= 0 || ! $base_currency || $partial_payment_amount <= 0 ) {
+				if ( $refund_gross > 0 && $this->accepts_currency( $this->get_partial_payment_paid_currency( $order ) ) ) {
+					$this->mark_partial_payment_debit_returned( $debit_id, (int) $order->get_customer_id() );
+				}
 				return array(
 					'amount'   => $refund_gross,
 					'currency' => $this->get_partial_payment_paid_currency( $order ), // Currency of $refund_gross (1.7.7).
@@ -3069,6 +3093,9 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				: min( round( $base_amount * ( $refund_gross / $partial_payment_amount ), $decimals ), $base_remaining );
 
 			$order->update_meta_data( '_woo_wallet_partial_refunded_base_total', $base_refunded + $amount );
+			if ( $amount > 0 && $this->accepts_currency( $base_currency ) ) {
+				$this->mark_partial_payment_debit_returned( $debit_id, (int) $order->get_customer_id() );
+			}
 			return array(
 				'amount'   => $amount,
 				'currency' => $base_currency,

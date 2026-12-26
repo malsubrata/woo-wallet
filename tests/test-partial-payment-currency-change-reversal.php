@@ -1086,6 +1086,43 @@ class Test_Partial_Payment_Currency_Change_Reversal extends WP_Ajax_UnitTestCase
 	}
 
 	/**
+	 * Debit returned by a cancel, a partial refund, the refund button or a raised-fee retry, then
+	 * the order deleted for good: the row still tells that its money went back.
+	 *
+	 * @dataProvider currency_moves
+	 *
+	 * @param string $currency     currency at the debit.
+	 * @param string $new_currency currency after the resume.
+	 * @param string $active       active currency.
+	 * @param float  $fee          wallet fee, $currency.
+	 */
+	public function test_delete_of_a_returned_debit_is_refused_after_its_order_is_deleted( $currency, $new_currency, $active, $fee ) {
+		foreach ( array( 'cancel', 'refund', 'button', 'retry' ) as $how ) {
+			self::$active = $active;
+			$id           = 'retry' === $how ? $this->debited_then_moved( $fee, $currency, $currency, $fee * 1.1 ) : $this->debited_then_moved( $fee, $currency, $new_currency );
+			$tx           = $this->marker( $id );
+			$before       = $this->raw();
+			if ( 'cancel' === $how ) {
+				wc_get_order( $id )->update_status( 'cancelled' );
+			} elseif ( 'refund' === $how ) {
+				$this->assertNotWPError( wc_create_refund( array( 'order_id' => $id, 'amount' => 25 ) ) );
+			} elseif ( 'button' === $how ) {
+				$order = wc_get_order( $id );
+				$owed  = woo_wallet()->wallet->get_partial_payment_unrefunded( $order );
+				$back  = woo_wallet()->wallet->prepare_partial_payment_reversal( $order, $owed['gross'], $owed['paid'], true );
+				woo_wallet()->wallet->credit( $order->get_customer_id(), $back['amount'], 'button', array( 'currency' => $back['currency'] ) );
+			} else {
+				woo_wallet()->wallet->woocommerce_order_processed( wc_get_order( $id ) );
+			}
+			$after = $this->raw();
+			$this->assertNotEqualsWithDelta( $before, $after, 0.001, $how );
+			wc_get_order( $id )->delete( true );
+			$this->assert_delete_refused( $tx, $after );
+			woo_wallet()->wallet->credit( get_wallet_transaction( $tx )->user_id, 100.0 - $after, 'reset', array( 'currency' => 'USD' ) );
+		}
+	}
+
+	/**
 	 * When the wallet share is taken, and the currencies.
 	 *
 	 * @return array
