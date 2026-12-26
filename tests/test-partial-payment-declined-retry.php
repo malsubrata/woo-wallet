@@ -164,6 +164,7 @@ class Test_Partial_Payment_Declined_Retry extends WP_UnitTestCase {
 		$this->set_integration_registered( true );
 		Woo_Wallet_Currency_Manager::instance()->unregister_provider( 'test-fx-declined' );
 		delete_option( '_wallet_settings_general' );
+		delete_option( '_wallet_settings_credit' );
 		$_POST    = array();
 		$_REQUEST = array();
 		wc_clear_notices();
@@ -675,5 +676,122 @@ class Test_Partial_Payment_Declined_Retry extends WP_UnitTestCase {
 			$cases[ "$first, weaker currency" ]   = array( $first, 'address', '', 'woo_wallet_partial_payment_changed', 'INR' );
 		}
 		return $cases;
+	}
+
+	/**
+	 * Coupon cashback charge: fee line or changed total, active currency, active currency later.
+	 *
+	 * @return array
+	 */
+	public function cashback_charges() {
+		return array(
+			'fee line, USD'             => array( 'no', 'USD', 'INR' ),
+			'fee line, KWD stronger'    => array( 'no', 'KWD', 'USD' ),
+			'fee line, INR weaker'      => array( 'no', 'INR', 'KWD' ),
+			'total changed, USD'        => array( 'yes', 'USD', 'INR' ),
+			'total changed, KWD strong' => array( 'yes', 'KWD', 'USD' ),
+			'total changed, INR weak'   => array( 'yes', 'INR', 'KWD' ),
+		);
+	}
+
+	/**
+	 * Reload the block checkout page.
+	 */
+	private function reload_block_checkout() {
+		$request = new WP_REST_Request( 'GET', '/wc/store/v1/checkout' );
+		$request->set_header( 'Nonce', wp_create_nonce( 'wc_store_api' ) );
+		$this->assertSame( 200, rest_do_request( $request )->get_status() );
+	}
+
+	/**
+	 * Card declined, checkout reloaded, clicked again: the order keeps
+	 * the coupon's charge, once. Paid, the customer gets it back as cashback, not a discount too.
+	 *
+	 * @dataProvider cashback_charges
+	 *
+	 * @param string $legacy   woo_wallet_legacy_coupon_cashback_total_mutation.
+	 * @param string $currency active currency at checkout.
+	 * @param string $later    active currency when paid.
+	 */
+	public function test_block_checkout_reload_keeps_the_coupon_cashback_charge( $legacy, $currency, $later ) {
+		self::$active = $currency;
+		$rate         = self::$rates[ $currency ];
+		update_option( '_wallet_settings_credit', array( 'process_cashback_status' => array( 'completed' ), 'woo_wallet_legacy_coupon_cashback_total_mutation' => $legacy ) );
+		$coupon = new WC_Coupon();
+		$coupon->set_code( 'reload' . wp_rand() );
+		$coupon->set_discount_type( 'percent' );
+		$coupon->set_amount( 10 );
+		$coupon->save();
+		update_post_meta( $coupon->get_id(), '_is_coupon_cashback', 'yes' );
+		$total = function () {
+			$order = $this->orders()[0];
+			clean_post_cache( $order->get_id() );
+			return (float) wc_get_order( $order->get_id() )->get_total();
+		};
+
+		$this->open_cart( 50.0, 0, 100.0 * $rate );
+		update_wallet_partial_payment_session( 0 );
+		WC()->cart->apply_coupon( $coupon->get_code() );
+		wc_clear_notices();
+		WC()->cart->calculate_totals();
+		$this->place_order( 'store_api' );
+		$this->assertEqualsWithDelta( 100.0 * $rate, $total(), 0.01, 'First click.' );
+		foreach ( array( 1, 2 ) as $time ) {
+			$this->reload_block_checkout();
+			$this->assertEqualsWithDelta( 100.0 * $rate, $total(), 0.01, "Reload $time." );
+		}
+		$this->place_order( 'store_api' );
+		$this->assertEqualsWithDelta( array( 100.0 * $rate, 100.0 * $rate ), self::$charged, 0.01, 'Both clicks.' );
+		$this->reload_block_checkout();
+		$this->assertCount( 1, $this->orders() );
+
+		self::$active = $later;
+		$order        = wc_get_order( $this->orders()[0]->get_id() );
+		$this->assertEqualsWithDelta( 100.0 * $rate, (float) $order->get_total(), 0.01, 'To pay from My Account.' );
+		$order->payment_complete( 'ok' );
+		wc_get_order( $order->get_id() )->update_status( 'completed' );
+		$this->assertEqualsWithDelta( 60.0, $this->raw(), 0.01, '50 and the 10 cashback.' );
+	}
+
+	/**
+	 * An order that is a draft again follows a changed cart: wallet share chosen, dropped, then
+	 * the coupon taken off. The charge follows, and without the coupon there is no cashback.
+	 *
+	 * @dataProvider cashback_charges
+	 *
+	 * @param string $legacy   woo_wallet_legacy_coupon_cashback_total_mutation.
+	 * @param string $currency active currency.
+	 */
+	public function test_block_checkout_reload_of_a_draft_follows_the_cart( $legacy, $currency ) {
+		self::$active = $currency;
+		$rate         = self::$rates[ $currency ];
+		update_option( '_wallet_settings_credit', array( 'process_cashback_status' => array( 'completed' ), 'woo_wallet_legacy_coupon_cashback_total_mutation' => $legacy ) );
+		$coupon = new WC_Coupon();
+		$coupon->set_code( 'gone' . wp_rand() );
+		$coupon->set_discount_type( 'percent' );
+		$coupon->set_amount( 10 );
+		$coupon->save();
+		update_post_meta( $coupon->get_id(), '_is_coupon_cashback', 'yes' );
+		$this->open_cart( 50.0, 0, 100.0 * $rate );
+		update_wallet_partial_payment_session( 0 );
+		WC()->cart->apply_coupon( $coupon->get_code() );
+		WC()->cart->calculate_totals();
+		$this->place_order( 'store_api' );
+		$this->orders()[0]->update_status( 'checkout-draft' );
+		foreach ( array( 30.0, 0.0 ) as $share ) {
+			update_wallet_partial_payment_session( $share * $rate );
+			WC()->cart->calculate_totals();
+			$this->reload_block_checkout();
+			$this->assertEqualsWithDelta( ( 100.0 - $share ) * $rate, (float) wc_get_order( $this->orders()[0]->get_id() )->get_total(), 0.01, "Share $share." );
+		}
+		WC()->cart->remove_coupons();
+		WC()->cart->calculate_totals();
+		$this->reload_block_checkout();
+		$order = wc_get_order( $this->orders()[0]->get_id() );
+		$this->assertEqualsWithDelta( 100.0 * $rate, (float) $order->get_total(), 0.01 );
+		$this->assertCount( 0, $order->get_fees() );
+		$order->payment_complete( 'ok' );
+		wc_get_order( $order->get_id() )->update_status( 'completed' );
+		$this->assertEqualsWithDelta( 50.0, $this->raw(), 0.01 );
 	}
 }

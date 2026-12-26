@@ -30,6 +30,13 @@ if ( ! class_exists( 'Woo_Wallet_Frontend' ) ) {
 		private $store_api_pay_order_id = 0;
 
 		/**
+		 * Order totals after keep_coupon_cashback_charge(), by order id: not raised twice in a request.
+		 *
+		 * @var float[]
+		 */
+		private $recharged_totals = array();
+
+		/**
 		 * Main instance
 		 *
 		 * @return class object
@@ -74,6 +81,7 @@ if ( ! class_exists( 'Woo_Wallet_Frontend' ) ) {
 
 			add_action( 'woocommerce_checkout_order_processed', array( $this, 'checkout_order_processed' ), 30 );
 			add_action( 'woocommerce_store_api_checkout_order_processed', array( $this, 'checkout_order_processed' ), 30 );
+			add_action( 'woocommerce_store_api_checkout_update_order_meta', array( $this, 'keep_coupon_cashback_charge' ), 30 );
 
 			add_action( 'woocommerce_review_order_after_order_total', array( $this, 'woocommerce_review_order_after_order_total' ) );
 
@@ -827,6 +835,38 @@ JS;
 				// The currency it was computed in: credited as is only if that is the order's (1.7.6).
 				WOO_Wallet_Helper::update_order_meta_data( $order->get_id(), '_wallet_cashback_currency', Woo_Wallet_Cashback::get_cart_cashback_currency() );
 			}
+			$this->charge_coupon_cashback( $order );
+		}
+
+		/**
+		 * Put the coupon cashback charge back on an unpaid order the block checkout has rebuilt.
+		 *
+		 * After a declined card every reload or change of the block checkout page rebuilds the
+		 * order from the cart, without the charge. Paid from My Account, the customer then got the
+		 * coupon as a discount and as cashback.
+		 *
+		 * @param WC_Order $order Order, its totals just calculated from its lines.
+		 * @return void
+		 * @since 1.7.7
+		 */
+		public function keep_coupon_cashback_charge( $order ) {
+			// Only an order that was charged before: a new one gets its charge when it is placed.
+			if ( $order instanceof WC_Order && WC()->cart && $order->get_meta( '_coupon_cashback_amount' ) ) {
+				$this->charge_coupon_cashback( $order );
+				$order->save();
+				$this->recharged_totals[ $order->get_id() ] = (float) $order->get_total( 'edit' );
+			}
+		}
+
+		/**
+		 * Charge the cart's cashback coupons back on its order: the customer pays the full price
+		 * and gets the discount as cashback.
+		 *
+		 * @param WC_Order $order Order of the session cart.
+		 * @return void
+		 * @since 1.7.7 Split from checkout_order_processed().
+		 */
+		private function charge_coupon_cashback( $order ) {
 			$_coupon_cashback_amount = 0;
 			foreach ( WC()->cart->get_coupons() as $code => $coupon ) {
 				$coupon_id           = $coupon->get_id();
@@ -867,6 +907,10 @@ JS;
 				// migration) and retain the old behaviour via the flag below.
 				$legacy_mutation = woo_wallet()->settings_api->get_option( 'woo_wallet_legacy_coupon_cashback_total_mutation', '_wallet_settings_credit', 'no' );
 				if ( 'yes' === $legacy_mutation ) {
+					$recharged = $this->recharged_totals[ $order->get_id() ] ?? null;
+					if ( null !== $recharged && abs( (float) $order->get_total( 'edit' ) - $recharged ) < 1e-6 ) {
+						return; // keep_coupon_cashback_charge() raised this total earlier in the same click.
+					}
 					// Legacy path preserved for upgraded sites.
 					$discount_total  = $order->get_discount_total( 'edit' );
 					$discount_total -= $_coupon_cashback_amount;
