@@ -11,7 +11,7 @@
  * the readme will list any important changes.
  *
  * @author  Subrata Mal
- * @version     1.1.5
+ * @version     1.1.6
  * @package StandaleneTech
  */
 
@@ -19,6 +19,11 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit; // Exit if accessed directly.
 }
 $parial_payment_amount = apply_filters( 'woo_wallet_partial_payment_amount', wc()->session->get( 'partial_payment_amount', 0 ) && woo_wallet()->wallet->get_wallet_balance( get_current_user_id(), 'edit' ) >= wc()->session->get( 'partial_payment_amount', 0 ) ? wc()->session->get( 'partial_payment_amount', 0 ) : woo_wallet()->wallet->get_wallet_balance( get_current_user_id(), 'edit' ) );
+// Already taken for this cart by its unpaid order (declined card): show that amount, not what is left.
+$cart_share = woo_wallet()->wallet->get_cart_share();
+if ( $cart_share ) {
+	$parial_payment_amount = $cart_share['share'];
+}
 if ( $parial_payment_amount <= 0 ) {
 	return;
 }

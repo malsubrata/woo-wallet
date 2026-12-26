@@ -197,6 +197,8 @@ final class Woo_Wallet {
 		add_action( 'woocommerce_store_api_checkout_order_processed', array( $this->wallet, 'woocommerce_order_processed' ), 99 );
 
 		add_action( 'woocommerce_cart_emptied', array( $this->wallet, 'clear_partial_payment_session' ) );
+		// Last: other plugins may still change the total in this hook.
+		add_action( 'woocommerce_after_calculate_totals', array( $this->wallet, 'drop_stale_cart_share' ), PHP_INT_MAX );
 
 		// Order-pay page: the two hooks above do not run there, and WooCommerce can have added
 		// the wallet fee to the order since they last did.

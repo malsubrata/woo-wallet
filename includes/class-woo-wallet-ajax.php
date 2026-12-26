@@ -486,7 +486,9 @@ if ( ! class_exists( 'Woo_Wallet_Ajax' ) ) {
 				wp_die();
 			}
 			if ( isset( $_POST['checked'] ) && 'true' === $_POST['checked'] ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing
-				update_wallet_partial_payment_session( woo_wallet()->wallet->get_wallet_balance( get_current_user_id(), 'edit' ) );
+				// Switched back on after a declined card: the share this cart's order already holds.
+				$cart_share = woo_wallet()->wallet->get_cart_share();
+				update_wallet_partial_payment_session( $cart_share ? $cart_share['chosen'] : woo_wallet()->wallet->get_wallet_balance( get_current_user_id(), 'edit' ) );
 			} else {
 				update_wallet_partial_payment_session();
 			}

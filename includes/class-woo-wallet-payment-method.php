@@ -93,7 +93,9 @@ if ( class_exists( 'WC_Payment_Gateway' ) ) {
 		 */
 		public function is_available() {
 			if ( is_checkout() ) {
-				return apply_filters( 'woo_wallet_payment_is_available', ( parent::is_available() && is_full_payment_through_wallet() && is_user_logged_in() && ! is_enable_wallet_partial_payment() && ! is_wallet_account_locked() ) );
+				// The cart's wallet share says nothing about an existing order being paid.
+				$is_partial = ! is_wc_endpoint_url( 'order-pay' ) && is_enable_wallet_partial_payment();
+				return apply_filters( 'woo_wallet_payment_is_available', ( parent::is_available() && is_full_payment_through_wallet() && is_user_logged_in() && ! $is_partial && ! is_wallet_account_locked() ) );
 			}
 			return parent::is_available();
 		}

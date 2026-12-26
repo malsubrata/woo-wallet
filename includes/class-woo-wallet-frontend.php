@@ -886,6 +886,12 @@ JS;
 		 * @since 1.2.1
 		 */
 		public function woo_wallet_add_partial_payment_fee() {
+			// Declined card, second try: the share this cart's unpaid order already holds, to the cent.
+			$cart_share = woo_wallet()->wallet->get_applied_cart_share();
+			if ( ! $cart_share && ! is_null( wc()->session ) && wc()->session->get( 'woo_wallet_cart_share' ) && ! woo_wallet()->wallet->get_cart_share() ) {
+				// Another cart now, or that order was paid or cancelled: the customer chooses again.
+				woo_wallet()->wallet->clear_partial_payment_session();
+			}
 			$balance        = woo_wallet()->wallet->get_wallet_balance( get_current_user_id(), 'edit' );
 			$session_amount = ( ! is_null( wc()->session ) ) ? (float) wc()->session->get( 'partial_payment_amount', 0 ) : 0;
 			$desired        = ( $session_amount && $balance >= $session_amount ) ? $session_amount : $balance;
@@ -898,7 +904,7 @@ JS;
 				$desired = $max_amount;
 			}
 
-			if ( $desired > 0 && is_enable_wallet_partial_payment() ) {
+			if ( ( $desired > 0 || $cart_share ) && is_enable_wallet_partial_payment() ) {
 				$mode = woo_wallet_get_partial_payment_tax_mode();
 				if ( 'tax_inclusive_wallet' === $mode ) {
 					// Taxable negative fee: WooCommerce adds its own negative tax on top
@@ -924,6 +930,9 @@ JS;
 						'taxable'   => false,
 						'tax_class' => 'non-taxable',
 					);
+				}
+				if ( $cart_share ) {
+					$fee['amount'] = -1 * $cart_share['fee'];
 				}
 				wc()->cart->fees_api()->add_fee( $fee );
 			} else {

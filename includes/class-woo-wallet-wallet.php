@@ -1559,11 +1559,156 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			$this->record_started_wallet_share( $order->get_id() );
 			// Update partial payment session. Kept when the payment is stopped, so the next click
 			// does not silently drop the wallet amount the customer chose.
-			// Also kept while the share is still to be taken: a retry after a declined card must
-			// carry the same share, or the order is held. Cleared with the cart instead.
-			if ( ! $this->is_partial_payment_debited_on_paid_status() ) {
+			// Also kept while the share is still to be taken, and once it was taken for this cart:
+			// a retry after a declined card must carry the same share, or the order is held, or the
+			// card is asked for the full total. Cleared with the cart instead.
+			if ( ! $this->is_partial_payment_debited_on_paid_status() && ! $this->remember_cart_share( $order->get_id() ) ) {
 				update_wallet_partial_payment_session();
 			}
+		}
+
+		/**
+		 * Remember that the wallet share on this cart was taken for this order.
+		 *
+		 * @param int $order_id order id.
+		 * @return bool False when there is no such share.
+		 * @since 1.7.7
+		 */
+		private function remember_cart_share( $order_id ): bool {
+			$order = WOO_Wallet_Helper::get_order_for_update( $order_id );
+			$fees  = is_null( wc()->session ) || is_null( wc()->cart ) ? array() : wc()->cart->get_fees();
+			if ( ! $order || ! isset( $fees['_via_wallet_partial_payment'] ) || ! $this->get_partial_payment_debit_row( $order ) ) {
+				return false;
+			}
+			wc()->session->set(
+				'woo_wallet_cart_share',
+				array(
+					'order_id' => $order->get_id(),
+					'debit_id' => absint( $order->get_meta( '_partial_pay_through_wallet_compleate' ) ),
+					'cart'     => $this->get_cart_share_key(),
+					'chosen'   => (float) wc()->session->get( 'partial_payment_amount', 0 ),
+					'fee'      => abs( (float) $fees['_via_wallet_partial_payment']->amount ),
+					'share'    => (float) get_order_partial_payment_amount( $order->get_id() ),
+				)
+			);
+			return true;
+		}
+
+		/**
+		 * The cart a share was taken for: items, quantities, currency. No totals: they are not
+		 * final while fees are added, and read as 0 in admin-ajax. drop_stale_cart_share() checks
+		 * them through WooCommerce's own cart hash.
+		 *
+		 * @return string
+		 * @since 1.7.7
+		 */
+		private function get_cart_share_key(): string {
+			$items = array_map( 'strval', wp_list_pluck( wc()->cart->get_cart_contents(), 'quantity' ) );
+			ksort( $items );
+			return md5( wp_json_encode( array( $items, get_woocommerce_currency() ) ) );
+		}
+
+		/**
+		 * The wallet share already taken for this same cart by its unpaid order.
+		 *
+		 * That money has left the balance, but a retry resumes the order and must not lose it.
+		 * Only while checkout would come back to that order, so no other order gets its amount.
+		 *
+		 * @return array|null order_id, debit_id, cart, chosen (session amount), fee (cart fee
+		 *                    before its tax), share (what the wallet paid).
+		 * @since 1.7.7
+		 */
+		public function get_cart_share(): ?array {
+			$share = is_null( wc()->session ) || is_null( wc()->cart ) ? null : wc()->session->get( 'woo_wallet_cart_share' );
+			if ( ! is_array( $share ) || $this->get_cart_share_key() !== $share['cart'] ) {
+				return null;
+			}
+			$order = wc_get_order( $share['order_id'] );
+			if ( ! $order instanceof WC_Order || ! $order->needs_payment() || ! $this->is_session_order( $order ) || absint( $order->get_customer_id() ) !== get_current_user_id()
+				|| absint( $order->get_meta( '_partial_pay_through_wallet_compleate' ) ) !== $share['debit_id']
+				|| (float) $order->get_meta( '_woo_wallet_partial_refunded_total' ) > 0
+				|| $this->partial_payment_debit_is_deleted( $order ) ) {
+				return null;
+			}
+			return $share;
+		}
+
+		/**
+		 * The cart share, when the customer still has the wallet amount switched on.
+		 *
+		 * @return array|null get_cart_share().
+		 * @since 1.7.7
+		 */
+		public function get_applied_cart_share(): ?array {
+			$share = $this->get_cart_share();
+			if ( ! $share ) {
+				return null;
+			}
+			return abs( (float) wc()->session->get( 'partial_payment_amount', 0 ) - $share['chosen'] ) < 1e-6 ? $share : null;
+		}
+
+		/**
+		 * Whether this is the unpaid order the session's checkout looks at first.
+		 *
+		 * @param WC_Order $order order.
+		 * @return bool
+		 * @since 1.7.7
+		 */
+		private function is_session_order( WC_Order $order ): bool {
+			$key = 'store-api' === $order->get_created_via() ? 'store_api_draft_order' : 'order_awaiting_payment';
+			return absint( wc()->session->get( $key ) ) === $order->get_id();
+		}
+
+		/**
+		 * Drop the cart share when checkout would open a new order instead of resuming the one
+		 * holding it (total, coupon or address changed), and price the cart again without it.
+		 *
+		 * @param WC_Cart $cart cart whose totals were just calculated.
+		 * @return void
+		 * @since 1.7.7
+		 */
+		public function drop_stale_cart_share( $cart ): void {
+			if ( wc()->cart !== $cart ) {
+				return;
+			}
+			$share = $this->get_applied_cart_share();
+			if ( ! $share || $this->does_cart_resume_order( wc_get_order( $share['order_id'] ) ) ) {
+				return;
+			}
+			$this->clear_partial_payment_session();
+			$cart->calculate_totals();
+		}
+
+		/**
+		 * WooCommerce's own test for resuming an unpaid order with the current cart.
+		 *
+		 * @param WC_Order $order order.
+		 * @return bool
+		 * @since 1.7.7
+		 */
+		private function does_cart_resume_order( WC_Order $order ): bool {
+			if ( ! $order->has_cart_hash( wc()->cart->get_cart_hash() ) ) {
+				return false;
+			}
+			// The block checkout also refuses an order whose address or coupons changed.
+			$trait = '\Automattic\WooCommerce\StoreApi\Utilities\DraftOrderTrait';
+			if ( 'store-api' !== $order->get_created_via() || ! trait_exists( $trait ) || ! method_exists( $trait, 'is_valid_draft_order' ) ) {
+				return true;
+			}
+			$draft = new class() {
+				use \Automattic\WooCommerce\StoreApi\Utilities\DraftOrderTrait;
+
+				/**
+				 * Public door to the trait's check.
+				 *
+				 * @param WC_Order $order order.
+				 * @return bool
+				 */
+				public function resumes( WC_Order $order ): bool {
+					return (bool) $this->is_valid_draft_order( $order );
+				}
+			};
+			return $draft->resumes( $order );
 		}
 
 		/**
@@ -1637,6 +1782,9 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 */
 		public function clear_partial_payment_session(): void {
 			update_wallet_partial_payment_session();
+			if ( ! is_null( wc()->session ) ) {
+				wc()->session->set( 'woo_wallet_cart_share', null );
+			}
 		}
 
 		/**

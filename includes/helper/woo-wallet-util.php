@@ -352,6 +352,10 @@ if ( ! function_exists( 'is_enable_wallet_partial_payment' ) ) {
 		if ( ! is_wallet_rechargeable_cart() && is_user_logged_in() && ! is_wallet_account_locked() && woo_wallet()->wallet->accepts_currency( get_woocommerce_currency() ) && ( ( ! is_null( wc()->session ) && wc()->session->get( 'partial_payment_amount', false ) ) || 'on' === woo_wallet()->settings_api->get_option( 'is_auto_deduct_for_partial_payment', '_wallet_settings_general' ) ) && $cart_total > apply_filters( 'woo_wallet_partial_payment_amount', woo_wallet()->wallet->get_wallet_balance( get_current_user_id(), 'edit' ) ) ) {
 			$is_enable = true;
 		}
+		// Already taken for this cart by its unpaid order (declined card): not a question of balance.
+		if ( woo_wallet()->wallet->get_applied_cart_share() ) {
+			$is_enable = true;
+		}
 		/**
 		 * Filters whether wallet partial payment is enabled for the current cart.
 		 *

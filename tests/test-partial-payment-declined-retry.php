@@ -1,0 +1,537 @@
+<?php
+/**
+ * 1.7.7: a declined card, then a second click on "Place order".
+ *
+ * With the wallet share taken at checkout (the default), the retry must charge the card the
+ * same reduced total again. Before, the share stayed on the first order while the card was
+ * asked for the full total. Runs WooCommerce's real classic and Store API checkouts.
+ *
+ * @package WooWallet\Tests
+ */
+
+/**
+ * @covers Woo_Wallet_Wallet::woocommerce_order_processed
+ * @covers Woo_Wallet_Frontend::woo_wallet_add_partial_payment_fee
+ */
+class Test_Partial_Payment_Declined_Retry extends WP_UnitTestCase {
+
+	/**
+	 * Active storefront currency for the test FX provider.
+	 *
+	 * @var string
+	 */
+	public static $active = 'USD';
+
+	/**
+	 * Units per 1 USD.
+	 *
+	 * @var array
+	 */
+	public static $rates = array(
+		'USD' => 1.0,
+		'KWD' => 0.3058,
+		'INR' => 83.0,
+	);
+
+	/**
+	 * Totals the card was asked for.
+	 *
+	 * @var array
+	 */
+	public static $charged = array();
+
+	/**
+	 * Customer id.
+	 *
+	 * @var int
+	 */
+	private $user_id;
+
+	/**
+	 * Integration instance registered for this test.
+	 *
+	 * @var Woo_Wallet_Multicurrency_Integration
+	 */
+	private $integration;
+
+	/**
+	 * Flip the integration's once-per-request guard.
+	 *
+	 * @param bool $value New value.
+	 */
+	private function set_integration_registered( $value ) {
+		$prop = new ReflectionProperty( 'Woo_Wallet_Multicurrency_Integration', 'hooks_registered' );
+		$prop->setAccessible( true );
+		$prop->setValue( null, $value );
+	}
+
+	/**
+	 * Unhook every method of the matching objects.
+	 *
+	 * @param callable $matches Receives the object.
+	 */
+	private function remove_hooks_of( $matches ) {
+		global $wp_filter;
+		foreach ( $wp_filter as $hook => $callbacks ) {
+			foreach ( $callbacks->callbacks as $priority => $entries ) {
+				foreach ( $entries as $entry ) {
+					if ( is_array( $entry['function'] ) && is_object( $entry['function'][0] ) && $matches( $entry['function'][0] ) ) {
+						remove_filter( $hook, $entry['function'], $priority );
+					}
+				}
+			}
+		}
+	}
+
+	/**
+	 * Provider and a declining card in place of the cheque gateway.
+	 */
+	public function set_up() {
+		parent::set_up();
+		update_option( 'woocommerce_currency', 'USD' );
+		delete_option( '_wallet_settings_general' );
+		self::$active  = 'USD';
+		self::$charged = array();
+		Woo_Wallet_Currency_Manager::instance()->register_provider(
+			new class() extends Woo_Wallet_Abstract_Currency_Provider {
+				public function get_id() {
+					return 'test-fx-declined';
+				}
+				public function get_label() {
+					return 'Test FX';
+				}
+				public function is_available() {
+					return true;
+				}
+				public function get_active_currency() {
+					return Test_Partial_Payment_Declined_Retry::$active;
+				}
+				public function get_rate( $from, $to ) {
+					$r = Test_Partial_Payment_Declined_Retry::$rates;
+					return isset( $r[ $from ], $r[ $to ] ) ? $r[ $to ] / $r[ $from ] : null;
+				}
+			},
+			1
+		);
+		add_filter(
+			'woocommerce_currency',
+			function () {
+				return self::$active;
+			},
+			999
+		);
+		add_filter(
+			'woocommerce_available_payment_gateways',
+			function ( $gateways ) {
+				$gateways['cheque'] = new class() extends WC_Payment_Gateway {
+					public function __construct() {
+						$this->id       = 'cheque';
+						$this->enabled  = 'yes';
+						$this->title    = 'Card';
+						$this->supports = array( 'products' );
+					}
+					public function is_available() {
+						return true;
+					}
+					public function process_payment( $order_id ) {
+						Test_Partial_Payment_Declined_Retry::$charged[] = (float) wc_get_order( $order_id )->get_total();
+						wc_add_notice( 'Declined', 'error' );
+						return array( 'result' => 'failure' );
+					}
+				};
+				return $gateways;
+			},
+			999
+		);
+		// WooCommerce adds this once, on the first Store API request; the test framework then drops it.
+		if ( ! has_action( 'woocommerce_rest_checkout_process_payment_with_context' ) ) {
+			( new \Automattic\WooCommerce\StoreApi\Legacy() )->init();
+		}
+		$this->set_integration_registered( false );
+		$this->integration = new Woo_Wallet_Multicurrency_Integration();
+		$this->user_id     = self::factory()->user->create( array( 'role' => 'customer' ) );
+	}
+
+	/**
+	 * Unregister the provider and settings.
+	 */
+	public function tear_down() {
+		$this->remove_hooks_of(
+			function ( $instance ) {
+				return $instance === $this->integration;
+			}
+		);
+		$this->set_integration_registered( true );
+		Woo_Wallet_Currency_Manager::instance()->unregister_provider( 'test-fx-declined' );
+		delete_option( '_wallet_settings_general' );
+		$_POST    = array();
+		$_REQUEST = array();
+		wc_clear_notices();
+		parent::tear_down();
+	}
+
+	/**
+	 * Raw ledger SUM for the customer.
+	 *
+	 * @return float
+	 */
+	private function raw() {
+		global $wpdb;
+		return (float) $wpdb->get_var( $wpdb->prepare( "SELECT COALESCE(SUM(CASE WHEN type='credit' THEN amount ELSE -amount END),0) FROM {$wpdb->base_prefix}woo_wallet_transactions WHERE user_id=%d AND deleted=0", $this->user_id ) ); // phpcs:ignore WordPress.DB
+	}
+
+	/**
+	 * The customer's orders, newest first.
+	 *
+	 * @return WC_Order[]
+	 */
+	private function orders() {
+		return wc_get_orders(
+			array(
+				'customer_id' => $this->user_id,
+				'limit'       => -1,
+				'orderby'     => 'ID',
+				'order'       => 'DESC',
+			)
+		);
+	}
+
+	/**
+	 * Cart worth 100 USD (in the active currency) with a wallet balance and a chosen share.
+	 *
+	 * @param float $balance wallet balance, USD.
+	 * @param float $share   chosen share, active currency.
+	 * @param float $price   product price, active currency.
+	 * @return int Product id.
+	 */
+	private function open_cart( $balance, $share, $price ) {
+		woo_wallet()->wallet->credit( $this->user_id, $balance, 'seed', array( 'currency' => 'USD' ) );
+		wp_set_current_user( $this->user_id );
+		// A request has one cart. The replaced cart's hooks would keep writing its empty contents
+		// to the session, which drops the Store API's draft order.
+		$this->remove_hooks_of(
+			function ( $instance ) {
+				return $instance instanceof WC_Cart_Session;
+			}
+		);
+		WC()->session  = null;
+		WC()->customer = null;
+		WC()->cart     = null;
+		WC()->initialize_session();
+		WC()->initialize_cart();
+		$product = new WC_Product_Simple();
+		$product->set_name( 'Declined retry' );
+		$product->set_regular_price( $price );
+		$product->set_virtual( true );
+		$product->save();
+		WC()->cart->empty_cart();
+		WC()->cart->add_to_cart( $product->get_id() );
+		update_wallet_partial_payment_session( $share );
+		WC()->cart->calculate_totals();
+		return $product->get_id();
+	}
+
+	/**
+	 * Click "Place order".
+	 *
+	 * @param string $route    classic|store_api.
+	 * @param string $postcode billing postcode.
+	 */
+	private function place_order( $route, $postcode = '90210' ) {
+		$address = array(
+			'first_name' => 'A',
+			'last_name'  => 'B',
+			'address_1'  => '1 St',
+			'city'       => 'Town',
+			'state'      => 'CA',
+			'postcode'   => $postcode,
+			'country'    => 'US',
+			'email'      => 'a@example.com',
+			'phone'      => '5555555555',
+		);
+		if ( 'store_api' === $route ) {
+			$request = new WP_REST_Request( 'POST', '/wc/store/v1/checkout' );
+			$request->set_header( 'Nonce', wp_create_nonce( 'wc_store_api' ) );
+			$request->set_body_params(
+				array(
+					'payment_method'  => 'cheque',
+					'billing_address' => $address,
+				)
+			);
+			rest_do_request( $request );
+		} else {
+			$_POST = array( 'payment_method' => 'cheque' );
+			foreach ( $address as $key => $value ) {
+				$_POST[ 'billing_' . $key ] = $value;
+			}
+			$_REQUEST['woocommerce-process-checkout-nonce'] = wp_create_nonce( 'woocommerce-process_checkout' );
+			wc_clear_notices();
+			WC()->checkout()->process_checkout();
+		}
+		wc_clear_notices();
+	}
+
+	/**
+	 * Route x currency (code, price, share, balance in USD, share in USD).
+	 *
+	 * @return array
+	 */
+	public function cases() {
+		$cases = array();
+		foreach ( array( 'classic', 'store_api' ) as $route ) {
+			$cases[ "$route base, whole balance" ] = array( $route, 'USD', 100.0, 80.0, 80.0, 80.0 );
+			$cases[ "$route base, part" ]          = array( $route, 'USD', 100.0, 50.0, 80.0, 50.0 );
+			$cases[ "$route stronger" ]            = array( $route, 'KWD', 30.58, 15.29, 80.0, 50.0 );
+			$cases[ "$route weaker" ]              = array( $route, 'INR', 8300.0, 4150.0, 80.0, 50.0 );
+		}
+		return $cases;
+	}
+
+	/**
+	 * Three clicks, three declines: one order, one debit, the same reduced charge each time.
+	 *
+	 * @dataProvider cases
+	 * @param string $route    route.
+	 * @param string $currency active currency.
+	 * @param float  $price    cart total.
+	 * @param float  $share    wallet share.
+	 * @param float  $balance  balance, USD.
+	 * @param float  $base     share, USD.
+	 */
+	public function test_retry_charges_the_same_reduced_total( $route, $currency, $price, $share, $balance, $base ) {
+		self::$active = $currency;
+		$this->open_cart( $balance, $share, $price );
+		$this->place_order( $route );
+		$this->assertCount( 1, self::$charged, 'Premise: the card was asked once.' );
+		$this->assertEqualsWithDelta( $price - $share, self::$charged[0], 0.01 );
+		$this->assertEqualsWithDelta( $balance - $base, $this->raw(), 0.01 );
+
+		$this->place_order( $route );
+		$this->place_order( $route );
+		$this->assertSame( array( self::$charged[0], self::$charged[0], self::$charged[0] ), self::$charged );
+		$this->assertEqualsWithDelta( $balance - $base, $this->raw(), 0.01, 'Taken once.' );
+		$this->assertCount( 1, $this->orders() );
+
+		$this->orders()[0]->payment_complete( 'ch_1' );
+		$this->assertContains( $this->orders()[0]->get_status(), array( 'processing', 'completed' ) );
+		$this->assertEqualsWithDelta( $balance - $base, $this->raw(), 0.01 );
+	}
+
+	/**
+	 * Route x what happens between the decline and the second click.
+	 *
+	 * @return array
+	 */
+	public function changes() {
+		$cases = array();
+		foreach ( array( 'classic', 'store_api' ) as $route ) {
+			// Second charge, balance after it.
+			$cases[ "$route order cancelled" ]    = array( $route, 'cancel', 100.0, 80.0 );
+			$cases[ "$route cart changed" ]       = array( $route, 'quantity', 200.0, 0.0 );
+			$cases[ "$route wallet switched off" ] = array( $route, 'off', 100.0, 0.0 );
+			$cases[ "$route order lost" ]         = array( $route, 'lost', 100.0, 0.0 );
+		}
+		return $cases;
+	}
+
+	/**
+	 * The remembered share never discounts anything but the order that holds the debit.
+	 *
+	 * @dataProvider changes
+	 * @param string     $route   route.
+	 * @param string     $change  what changes.
+	 * @param float      $charge  second charge.
+	 * @param float      $balance balance after the second click.
+	 */
+	public function test_remembered_share_is_not_a_discount( $route, $change, $charge, $balance ) {
+		$this->open_cart( 80.0, 80.0, 100.0 );
+		$this->place_order( $route );
+		$this->assertSame( array( 20.0 ), self::$charged, 'Premise.' );
+		$this->assertEqualsWithDelta( 0.0, $this->raw(), 0.01, 'Premise: the wallet is empty.' );
+		$first = $this->orders()[0]->get_id();
+
+		if ( 'cancel' === $change ) {
+			$this->orders()[0]->update_status( 'cancelled' );
+		} elseif ( 'quantity' === $change ) {
+			WC()->cart->set_quantity( key( WC()->cart->get_cart() ), 2 );
+		} elseif ( 'off' === $change ) {
+			update_wallet_partial_payment_session();
+		} else {
+			WC()->session->set( 'store_api_draft_order', null );
+			WC()->session->set( 'order_awaiting_payment', null );
+		}
+		WC()->cart->calculate_totals();
+		$this->place_order( $route );
+
+		$this->assertSame( array( 20.0, $charge ), self::$charged );
+		$this->assertEqualsWithDelta( $balance, $this->raw(), 0.01 );
+		if ( 'cancel' !== $change ) {
+			wc_get_order( $first )->update_status( 'cancelled' );
+			$this->assertEqualsWithDelta( 80.0, $this->raw(), 0.01, 'The first order gives its share back once.' );
+		}
+	}
+
+	/**
+	 * Both checkouts.
+	 *
+	 * @return array
+	 */
+	public function routes() {
+		return array( array( 'classic' ), array( 'store_api' ) );
+	}
+
+	/**
+	 * Postcode corrected after the decline. Classic checkout resumes the order; the block
+	 * checkout opens a new one, which must not carry the first order's share (it was stopped on
+	 * every click) nor take a second one.
+	 *
+	 * @dataProvider routes
+	 * @param string $route route.
+	 */
+	public function test_address_changed( $route ) {
+		foreach ( array( 80.0, 160.0 ) as $balance ) {
+			self::$charged = array();
+			$this->user_id = self::factory()->user->create( array( 'role' => 'customer' ) );
+			update_option( 'woocommerce_calc_taxes', 'yes' );
+			update_option( 'woocommerce_tax_based_on', 'billing' );
+			// 200 for 160: a balance over the total would pay in full.
+			$price = $balance > 100 ? 200.0 : 100.0;
+			$this->open_cart( $balance, 80.0, $price );
+			$this->place_order( $route );
+			$this->place_order( $route, '90001' );
+			$this->place_order( $route, '90001' );
+			$next = 'classic' === $route ? $price - 80.0 : $price;
+			$this->assertSame( array( $price - 80.0, $next, $next ), self::$charged );
+			$this->assertEqualsWithDelta( $balance - 80.0, $this->raw(), 0.01, 'Taken once.' );
+			$this->assertCount( 'classic' === $route ? 1 : 2, $this->orders() );
+		}
+	}
+
+	/**
+	 * Cart recalculated in admin-ajax, and the wallet switched off and on there by our own
+	 * handler: the share survives both.
+	 *
+	 * @dataProvider routes
+	 * @param string $route route.
+	 */
+	public function test_share_survives_admin_ajax( $route ) {
+		require_once dirname( __DIR__ ) . '/includes/class-woo-wallet-ajax.php';
+		$this->open_cart( 80.0, 80.0, 100.0 );
+		$this->place_order( $route );
+		$die = function () {
+			return function () {
+				throw new Exception( 'died' );
+			};
+		};
+		add_filter( 'wp_die_handler', $die, 999 );
+		add_filter( 'wp_die_ajax_handler', $die, 999 );
+		set_current_screen( 'dashboard' );
+		$this->assertTrue( is_admin(), 'Premise.' );
+		WC()->cart->calculate_totals();
+		foreach ( array( 'false', 'true' ) as $checked ) {
+			$_POST['checked'] = $checked;
+			try {
+				Woo_Wallet_Ajax::instance()->woo_wallet_partial_payment_update_session();
+			} catch ( Exception $e ) {
+				$this->assertSame( 'died', $e->getMessage() );
+			}
+			WC()->cart->calculate_totals();
+		}
+		unset( $GLOBALS['current_screen'] );
+		$this->assertFalse( is_admin() );
+		$this->place_order( $route );
+		$this->assertSame( array( 20.0, 20.0 ), self::$charged );
+		$this->assertEqualsWithDelta( 0.0, $this->raw(), 0.01 );
+		$this->assertCount( 1, $this->orders() );
+	}
+
+	/**
+	 * Taxable fee before or after ours, in both tax modes: the same charge again.
+	 *
+	 * @dataProvider fees
+	 * @param string $route    route.
+	 * @param int    $priority fee hook priority (ours is 10).
+	 * @param string $mode     partial payment tax mode.
+	 */
+	public function test_retry_with_a_taxable_fee( $route, $priority, $mode ) {
+		update_option( '_wallet_settings_general', array( 'partial_payment_tax_treatment' => $mode ) );
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		update_option( 'woocommerce_tax_based_on', 'base' );
+		WC_Tax::_insert_tax_rate(
+			array(
+				'tax_rate'          => '20',
+				'tax_rate_name'     => 'VAT',
+				'tax_rate_priority' => 1,
+				'tax_rate_order'    => 1,
+			)
+		);
+		add_action(
+			'woocommerce_cart_calculate_fees',
+			function () {
+				WC()->cart->add_fee( 'Handling', 10, true );
+			},
+			$priority
+		);
+		$this->open_cart( 80.0, 80.0, 100.0 );
+		$this->place_order( $route );
+		$this->assertEqualsWithDelta( 0.0, $this->raw(), 0.01, 'Premise: 80 taken.' );
+		$this->assertEqualsWithDelta( 52.0, self::$charged[0], 0.01, 'Premise: 132 - 80.' );
+		$this->place_order( $route );
+		$this->assertSame( array( self::$charged[0], self::$charged[0] ), self::$charged );
+		$this->assertCount( 1, $this->orders() );
+	}
+
+	/**
+	 * Route x fee priority x tax mode.
+	 *
+	 * @return array
+	 */
+	public function fees() {
+		$cases = array();
+		foreach ( array( 'classic', 'store_api' ) as $route ) {
+			foreach ( array( 5, 20 ) as $priority ) {
+				foreach ( array( 'payment', 'tax_inclusive_wallet' ) as $mode ) {
+					$cases[] = array( $route, $priority, $mode );
+				}
+			}
+		}
+		return $cases;
+	}
+
+	/**
+	 * Currency switched after the decline: the old amount is not reused in the new currency.
+	 *
+	 * @dataProvider routes
+	 * @param string $route route.
+	 */
+	public function test_currency_switched( $route ) {
+		$this->open_cart( 80.0, 80.0, 100.0 );
+		$this->place_order( $route );
+		self::$active = 'INR';
+		WC()->cart->calculate_totals();
+		$this->place_order( $route );
+		$this->assertSame( array( 20.0, 100.0 ), self::$charged, 'The test product has one price in every currency.' );
+		$this->assertEqualsWithDelta( 0.0, $this->raw(), 0.01 );
+	}
+
+	/**
+	 * A share on the cart does not hide the wallet for paying an existing order.
+	 */
+	public function test_wallet_gateway_on_order_pay() {
+		$this->open_cart( 80.0, 80.0, 100.0 );
+		$this->place_order( 'classic' );
+		$order = $this->orders()[0];
+		woo_wallet()->wallet->credit( $this->user_id, 50, 'top-up', array( 'currency' => 'USD' ) );
+		$this->assertTrue( is_enable_wallet_partial_payment(), 'Premise: the share applies.' );
+		add_filter( 'woocommerce_is_checkout', '__return_true' );
+		$gateway          = new Woo_Gateway_Wallet_payment();
+		$gateway->enabled = 'yes';
+		$this->assertFalse( $gateway->is_available(), 'Checkout: not next to a partial payment.' );
+		$GLOBALS['wp']->query_vars['order-pay'] = $order->get_id();
+		set_query_var( 'order-pay', $order->get_id() );
+		$available = $gateway->is_available();
+		unset( $GLOBALS['wp']->query_vars['order-pay'] );
+		set_query_var( 'order-pay', '' );
+		$this->assertTrue( $available, '130 - 80 = 50 pays the remaining 20.' );
+	}
+}
