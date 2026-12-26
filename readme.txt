@@ -152,11 +152,23 @@ Nothing is sent unless the administrator ticks the consent box (unticked by defa
 == Changelog ==
 
 = v1.7.7 (Unreleased) =
-* Tweak - Development in progress.
+* Fix - Refunds of wallet-paid orders return only the refunded amount when the order total was lowered or the order was split after payment. An order note tells you when part of the payment was not returned.
+* Fix - Refunding a top-up order whose total was lowered takes back only the refunded share. Applies to top-ups credited after this update.
+* Fix - Coupon cashback includes the tax charged at checkout on stores that show cart prices with tax. New orders only, so affected stores will pay out more cashback.
+* Fix - Reloading the block checkout after a declined card no longer lowers the order total by the coupon cashback amount.
+* Fix - A fixed top-up gateway charge is converted to the order currency.
+* Fix - Cancelling or refunding a part-paid order returns the wallet amount after the order currency was changed.
+* Fix - The refund that completes an order returns all of the wallet amount still left on it, even if earlier refunds returned none.
+* Fix - A wallet payment that was already refunded can no longer be deleted for a second return, including partial payments refunded after this update whose order was deleted. Bulk delete in the REST API deletes nothing if the selection includes one.
+* Fix - Retrying a declined card keeps the wallet amount in more cases, and the block checkout stops if the total rose during the click.
+* Fix - Orders paid without the wallet amount their payment started with go on hold for review.
+* Tweak - When the wallet amount cannot be taken, checkout stops before the card is charged and the order stays payable.
+* Tweak - Developers: _wc_wallet_purchase_gateway_charge now holds a fixed charge in the order currency. Remove any code of yours that already converts the charge_amount_<gateway> setting.
+* Tweak - Developers: woo_wallet_partial_payment_debit_failed can fire on every retry, with the order still pending. woo_wallet_partial_payment_refund_amount receives the currency the wallet amount was paid in.
 
 [See changelog for all versions](https://raw.githubusercontent.com/malsubrata/woo-wallet/master/changelog.txt).
 
 == Upgrade Notice ==
 
 = 1.7.7 =
-Development in progress.
+Fixes wallet refunds on edited, split and multi-currency orders, and declined-card retries. Coupon cashback now includes tax on stores that show cart prices with tax, so payouts can rise on new orders. Test on staging first.
