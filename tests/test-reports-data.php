@@ -41,6 +41,9 @@ class Test_Reports_Data extends WP_UnitTestCase {
 		$this->user_a = self::factory()->user->create( array( 'role' => 'customer' ) );
 		$this->user_b = self::factory()->user->create( array( 'role' => 'customer' ) );
 
+		// transfer() commits, so other tests can leave rows behind. Rolled back with this test.
+		$GLOBALS['wpdb']->query( "DELETE FROM {$GLOBALS['wpdb']->base_prefix}woo_wallet_transactions" ); // phpcs:ignore WordPress.DB
+
 		// User A: +100, -30  => net 70.
 		woo_wallet()->wallet->credit( $this->user_a, 100, 'seed a credit' );
 		woo_wallet()->wallet->debit( $this->user_a, 30, 'seed a debit' );
