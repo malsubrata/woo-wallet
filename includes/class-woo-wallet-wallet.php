@@ -1641,18 +1641,22 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 * the cart-side logic in `get_woowallet_coupon_cashback_amount()` but
 		 * operates against a WC_Order instead of WC()->cart.
 		 *
+		 * With tax when the checkout charged it with tax (1.7.7). Orders placed before that
+		 * have no record of it and keep the amount without tax, also when recalculated.
+		 *
 		 * @param WC_Order $order The order.
 		 * @return float
 		 *
 		 * @since 1.6.1
 		 */
 		private function compute_order_coupon_cashback( $order ) {
-			$amount = 0.0;
+			$with_tax = (bool) $order->get_meta( '_coupon_cashback_with_tax' );
+			$amount   = 0.0;
 			foreach ( $order->get_coupons() as $coupon_item ) {
 				$coupon              = new WC_Coupon( $coupon_item->get_code() );
 				$_is_coupon_cashback = get_post_meta( $coupon->get_id(), '_is_coupon_cashback', true );
 				if ( 'yes' === $_is_coupon_cashback ) {
-					$amount += (float) $coupon_item->get_discount();
+					$amount += (float) $coupon_item->get_discount() + ( $with_tax ? (float) $coupon_item->get_discount_tax() : 0.0 );
 				}
 			}
 			return $amount;

@@ -847,9 +847,17 @@ JS;
 			}
 			if ( ! $_coupon_cashback_amount && ( $stale_fee || $order->get_meta( '_coupon_cashback_amount' ) ) ) {
 				$order->delete_meta_data( '_coupon_cashback_amount' );
+				$order->delete_meta_data( '_coupon_cashback_with_tax' );
 				$stale_fee ? $order->calculate_totals( false ) : $order->save(); // calculate_totals() saves.
 			}
 			if ( $_coupon_cashback_amount ) {
+				// Charged with tax: the credit must include it too (1.7.7). Kept on the order, because
+				// the shop's tax display can change before the credit.
+				if ( WC()->cart->display_cart_ex_tax ) {
+					$order->delete_meta_data( '_coupon_cashback_with_tax' );
+				} else {
+					$order->update_meta_data( '_coupon_cashback_with_tax', '1' );
+				}
 				// Always snapshot the coupon cashback amount for the credit-time recompute fallback.
 				WOO_Wallet_Helper::update_order_meta_data( $order, '_coupon_cashback_amount', $_coupon_cashback_amount );
 
