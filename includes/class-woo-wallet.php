@@ -226,6 +226,8 @@ final class Woo_Wallet {
 		}
 
 		add_action( 'woocommerce_order_status_cancelled', array( $this->wallet, 'process_cancelled_order' ) );
+		add_action( 'woocommerce_before_delete_order', array( $this->wallet, 'keep_partial_payment_return' ) );
+		add_action( 'before_delete_post', array( $this->wallet, 'keep_partial_payment_return' ) );
 		Woo_Wallet_Wallet::refund_ledger_since(); // Start the 1.7.5 refund counters' clock on upgrade.
 		add_action( 'woocommerce_order_refunded', array( $this->wallet, 'process_refunded_order' ), 10, 2 );
 		add_action( 'woocommerce_order_refunded', array( $this->wallet, 'process_partial_payment_refund' ), 10, 2 );

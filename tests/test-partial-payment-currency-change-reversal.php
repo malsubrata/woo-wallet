@@ -1123,6 +1123,45 @@ class Test_Partial_Payment_Currency_Change_Reversal extends WP_Ajax_UnitTestCase
 	}
 
 	/**
+	 * Returned before 1.7.7, so without a record on the debit: deleting the order writes it,
+	 * from the order API and from the posts screen. A debit that never went back gets none.
+	 *
+	 * @dataProvider currency_moves
+	 *
+	 * @param string $currency     currency at the debit.
+	 * @param string $new_currency currency after the resume.
+	 * @param string $active       active currency.
+	 * @param float  $fee          wallet fee, $currency.
+	 */
+	public function test_deleting_an_order_records_a_return_from_before_177( $currency, $new_currency, $active, $fee ) {
+		global $wpdb;
+		self::$active = $active;
+		foreach ( array( 'cancel', 'refund', 'post' ) as $how ) {
+			$id = $this->debited_then_moved( $fee, $currency, $new_currency );
+			$tx = $this->marker( $id );
+			if ( 'refund' === $how ) {
+				$this->assertNotWPError( wc_create_refund( array( 'order_id' => $id, 'amount' => 25 ) ) );
+			} else {
+				wc_get_order( $id )->update_status( 'cancelled' );
+			}
+			$after = $this->raw();
+			$wpdb->delete( "{$wpdb->base_prefix}woo_wallet_transaction_meta", array( 'transaction_id' => $tx, 'meta_key' => '_partial_payment_returned' ) ); // phpcs:ignore WordPress.DB
+			if ( 'post' === $how && 'shop_order' === get_post_type( $id ) ) {
+				wp_delete_post( $id, true );
+			} else {
+				wc_get_order( $id )->delete( true );
+			}
+			$this->assertFalse( wc_get_order( $id ) );
+			$this->assert_delete_refused( $tx, $after );
+			woo_wallet()->wallet->credit( get_wallet_transaction( $tx )->user_id, 100.0 - $after, 'reset', array( 'currency' => 'USD' ) );
+		}
+		$id = $this->debited_then_moved( $fee, $currency, $new_currency );
+		$tx = $this->marker( $id );
+		wc_get_order( $id )->delete( true );
+		$this->assertEmpty( get_wallet_transaction_meta( $tx, '_partial_payment_returned' ) );
+	}
+
+	/**
 	 * When the wallet share is taken, and the currencies.
 	 *
 	 * @return array

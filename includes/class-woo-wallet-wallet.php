@@ -2872,6 +2872,40 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		}
 
 		/**
+		 * An order is about to be deleted for good: keep on its partial-payment debits that they
+		 * went back. Returns from before 1.7.7 are only recorded on the order.
+		 *
+		 * The posts screen deletes without the WooCommerce hook, so this also runs on
+		 * before_delete_post, for every post type.
+		 *
+		 * @param int $order_id Order, or any post.
+		 * @return void
+		 * @since 1.7.7
+		 */
+		public function keep_partial_payment_return( $order_id ): void {
+			global $wpdb;
+			$order_id = absint( $order_id );
+			if ( ! $order_id || ( 'before_delete_post' === current_action() && 'shop_order' !== get_post_type( $order_id ) ) ) {
+				return;
+			}
+			// By the debit's link: a cancel takes the marker off the order.
+			$debits = $wpdb->get_results( $wpdb->prepare( "SELECT t.transaction_id, t.user_id FROM {$wpdb->base_prefix}woo_wallet_transaction_meta m JOIN {$wpdb->base_prefix}woo_wallet_transactions t ON t.transaction_id = m.transaction_id WHERE m.meta_key = '_partial_payment_order_id' AND m.meta_value = %s AND t.blog_id = %d AND t.type = 'debit' AND t.deleted = 0", (string) $order_id, get_current_blog_id() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+			try {
+				foreach ( $debits as $debit ) {
+					$payment = array(
+						'kind'     => 'partial',
+						'order_id' => $order_id,
+					);
+					if ( $this->is_order_debit_returned( $payment, (int) $debit->transaction_id ) ) {
+						$this->mark_partial_payment_debit_returned( (int) $debit->transaction_id, (int) $debit->user_id );
+					}
+				}
+			} catch ( Throwable $e ) { // Never stop the deletion.
+				wc_get_logger()->error( sprintf( 'Order #%1$d is being deleted, and whether its wallet payment went back could not be recorded: %2$s', $order_id, $e->getMessage() ), array( 'source' => 'woo-wallet' ) );
+			}
+		}
+
+		/**
 		 * Flag an order's wallet share as refunded in full (the claim before the credit).
 		 *
 		 * Also records whether the order was unpaid at that moment (pending, on-hold, failed,
