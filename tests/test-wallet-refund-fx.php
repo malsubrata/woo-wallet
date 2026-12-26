@@ -59,7 +59,7 @@ class Test_Wallet_Refund_Fx extends WP_UnitTestCase {
 					return Test_Wallet_Refund_Fx::$active;
 				}
 				public function get_rate( $from, $to ) {
-					$usd = array( 'USD' => 1.0, 'EUR' => Test_Wallet_Refund_Fx::$usd_per_eur, 'INR' => 1 / 83 );
+					$usd = array( 'USD' => 1.0, 'EUR' => Test_Wallet_Refund_Fx::$usd_per_eur, 'INR' => 1 / 83, 'IDR' => 0.00006 );
 					return isset( $usd[ $from ], $usd[ $to ] ) ? $usd[ $from ] / $usd[ $to ] : null;
 				}
 			},
@@ -654,5 +654,240 @@ class Test_Wallet_Refund_Fx extends WP_UnitTestCase {
 		}
 		$this->assertSame( array( $credit => true, $tx => true, 999999999 => false ), $this->bulk_delete( array( $credit, $tx, $tx, 999999999 ), false ) );
 		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * Give the order another total, as an admin edit does.
+	 *
+	 * @param WC_Order $order order.
+	 * @param float    $total new total.
+	 * @return WC_Order
+	 */
+	private function set_order_total( $order, $total ) {
+		$order = wc_get_order( $order->get_id() );
+		$order->set_total( $total );
+		$order->save();
+		return wc_get_order( $order->get_id() );
+	}
+
+	/**
+	 * Total edited after the payment: a refund returns its own share of what the wallet paid,
+	 * and all refunds together never more than that.
+	 *
+	 * @dataProvider full_payments
+	 *
+	 * @param string $currency order currency.
+	 * @param string $active   active currency.
+	 * @param float  $total    order total.
+	 * @param float  $base     base debited.
+	 * @param bool   $linked   debit linked to its order.
+	 */
+	public function test_refund_after_the_total_was_edited( $currency, $active, $total, $base, $linked ) {
+		// Down to 40%: half of that, then the other half.
+		$order = $this->set_order_total( $this->full_payment( $currency, $active, $total, $base, $linked ), $total * 0.4 );
+		$this->refund( $order, $total * 0.2 );
+		$this->assertEqualsWithDelta( 200.0 - $base * 0.8, $this->raw(), 0.011 );
+		$this->refund( $order, $total * 0.2 );
+		$this->assertEqualsWithDelta( 200.0 - $base * 0.6, $this->raw(), 0.011, 'Was the whole payment.' );
+		$notes = implode( ' ', wp_list_pluck( wc_get_order_notes( array( 'order_id' => $order->get_id() ) ), 'content' ) );
+		$this->assertStringContainsString( 'the total of this order is now', $notes );
+
+		// Up to double: the wallet paid only the first half of it.
+		woo_wallet()->wallet->credit( $this->user_id, 200.0 - $this->raw(), 'reset', array( 'currency' => 'USD' ) );
+		$order = $this->set_order_total( $this->full_payment( $currency, $active, $total, $base, $linked ), $total * 2 );
+		$this->refund( $order, $total );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+		$this->assertNotSame( '', woo_wallet()->wallet->refund_refusal_reason( wc_get_order( $order->get_id() ), $total ) );
+		$this->assertFalse( woo_wallet()->wallet->refund_order_to_wallet( wc_get_order( $order->get_id() ), $total, 'more' ) );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * Debit from before the original amount was stored: the base amount is the paid total when
+	 * the order is in base.
+	 */
+	public function test_refund_after_the_total_was_edited_without_an_original_amount() {
+		global $wpdb;
+		$order = $this->full_payment( 'USD', 'EUR', 100.0, 100.0, false );
+		$wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->base_prefix}woo_wallet_transactions SET original_amount = NULL, original_currency = NULL WHERE transaction_id = %d", $order->get_transaction_id() ) ); // phpcs:ignore WordPress.DB
+		$this->refund( $this->set_order_total( $order, 40 ), 40 );
+		$this->assertEqualsWithDelta( 140.0, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * The order halved, and a second order for the other half carrying the same payment.
+	 *
+	 * @param WC_Order $order order.
+	 * @param float    $total its total.
+	 * @return WC_Order[]
+	 */
+	private function split( $order, $total ) {
+		$other = new WC_Order();
+		$other->set_customer_id( $this->user_id );
+		$other->set_currency( $order->get_currency() );
+		$other->set_payment_method( 'wallet' );
+		$other->set_total( $total / 2 );
+		$other->set_transaction_id( $order->get_transaction_id() );
+		$other->set_status( 'processing' );
+		$other->save();
+		return array( $this->set_order_total( $order, $total / 2 ), wc_get_order( $other->get_id() ) );
+	}
+
+	/**
+	 * Split order: the halves return the payment once, whichever is refunded first.
+	 *
+	 * @dataProvider full_payments
+	 *
+	 * @param string $currency order currency.
+	 * @param string $active   active currency.
+	 * @param float  $total    order total.
+	 * @param float  $base     base debited.
+	 * @param bool   $linked   debit linked to its order.
+	 */
+	public function test_split_order_returns_the_payment_once( $currency, $active, $total, $base, $linked ) {
+		foreach ( array( false, true ) as $reverse ) {
+			$orders = $this->split( $this->full_payment( $currency, $active, $total, $base, $linked ), $total );
+			$tx     = (int) $orders[0]->get_transaction_id();
+			$orders = $reverse ? array_reverse( $orders ) : $orders;
+			$this->refund( $orders[0], $total / 2 );
+			$this->assertEqualsWithDelta( 200.0 - $base / 2, $this->raw(), 0.001 );
+			$result = woo_wallet()->wallet->delete_transaction( $tx );
+			$this->assertWPError( $result, 'Half of it already went back.' );
+			$this->refund( $orders[1], $total / 2 );
+			$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+
+			// Halves edited up afterwards: nothing left.
+			foreach ( $orders as $order ) {
+				$order = $this->set_order_total( $order, $total );
+				$this->assertFalse( woo_wallet()->wallet->refund_order_to_wallet( $order, $total / 2, 'more' ) );
+			}
+			$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+		}
+	}
+
+	/**
+	 * One half refunded before 1.7.7, when only the order kept the count.
+	 */
+	public function test_split_order_counts_a_refund_from_before_the_shared_counter() {
+		$orders = $this->split( $this->full_payment( 'EUR', 'EUR', 100.0, 108.0, true ), 100.0 );
+		$orders[0]->update_meta_data( '_woo_wallet_refunded_base_total', 108 );
+		$orders[0]->update_meta_data( '_woo_wallet_refunded_order_total', 50 );
+		$orders[0]->save();
+		$this->assertFalse( woo_wallet()->wallet->refund_order_to_wallet( $orders[1], 50, 'more' ) );
+		$this->assertEqualsWithDelta( 92.0, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * Split order, payment deleted (money back): neither half can be refunded.
+	 */
+	public function test_split_order_after_the_payment_was_deleted_is_refused() {
+		$orders = $this->split( $this->full_payment( 'INR', 'USD', 8300.0, 100.0, true ), 8300.0 );
+		$this->assertTrue( woo_wallet()->wallet->delete_transaction( (int) $orders[0]->get_transaction_id() ) );
+		foreach ( $orders as $order ) {
+			$order = wc_get_order( $order->get_id() );
+			$this->assertNotSame( '', woo_wallet()->wallet->refund_refusal_reason( $order, 4150 ) );
+			$this->assertFalse( woo_wallet()->wallet->refund_order_to_wallet( $order, 4150, 'x' ) );
+		}
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * Both halves refunded at the same time: the second waits for the first.
+	 */
+	public function test_split_order_refunds_share_one_lock() {
+		$orders = $this->split( $this->full_payment( 'EUR', 'USD', 100.0, 108.0, true ), 100.0 );
+		$other  = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		$lock   = 'woo_wallet_order_refund_' . $orders[0]->get_id();
+		$this->assertSame( '1', $other->get_var( $other->prepare( 'SELECT GET_LOCK(%s, 0)', $lock ) ) );
+		add_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+		$this->assertFalse( woo_wallet()->wallet->refund_order_to_wallet( $orders[1], 50, 'x' ) );
+		$other->query( $other->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+		$other->close();
+		$this->assertNotFalse( woo_wallet()->wallet->refund_order_to_wallet( $orders[1], 50, 'x' ) );
+		remove_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+		$this->assertEqualsWithDelta( 146.0, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * 1e8 and up does not fit the original amount column: sized by the order total.
+	 */
+	public function test_half_refund_of_an_order_too_large_for_the_column() {
+		woo_wallet()->wallet->credit( $this->user_id, 9000, 'more', array( 'currency' => 'USD' ) );
+		self::$active = 'IDR';
+		wp_set_current_user( $this->user_id );
+		$order = new WC_Order();
+		$order->set_customer_id( $this->user_id );
+		$order->set_currency( 'IDR' );
+		$order->set_payment_method( 'wallet' );
+		$order->set_total( 150000000 );
+		$order->save();
+		$order->payment_complete();
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001, 'Paid 9000.' );
+		$this->refund( wc_get_order( $order->get_id() ), 75000000 );
+		$this->assertEqualsWithDelta( 4700.0, $this->raw(), 0.001 );
+		$this->refund( wc_get_order( $order->get_id() ), 75000000 );
+		$this->assertEqualsWithDelta( 9200.0, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * Order moved to the store currency after the payment: its own total is the measure.
+	 */
+	public function test_refund_after_the_order_currency_changed_to_base() {
+		$order = $this->full_payment( 'INR', 'INR', 8300.0, 100.0, true );
+		$order->set_currency( 'USD' );
+		$order->save();
+		$this->refund( $order, 4150 );
+		$this->assertEqualsWithDelta( 150.0, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * Refunded in part, order deleted for good: the payment can still not be given back whole.
+	 */
+	public function test_delete_after_a_refund_and_a_deleted_order_is_refused() {
+		foreach ( array( false, true ) as $on_split ) {
+			$orders = $this->split( $this->full_payment( 'EUR', 'USD', 100.0, 108.0, true ), 100.0 );
+			$before = $this->raw();
+			$tx     = (int) $orders[0]->get_transaction_id();
+			$this->refund( $orders[ (int) $on_split ], 50 );
+			wc_get_order( $orders[0]->get_id() )->delete( true );
+			$this->assertWPError( woo_wallet()->wallet->delete_transaction( $tx ) );
+			$this->assertWPError( woo_wallet()->wallet->delete_transaction( $tx, true ) );
+			$this->assertEqualsWithDelta( $before + 54.0, $this->raw(), 0.001 );
+			woo_wallet()->wallet->credit( $this->user_id, 200.0 - $this->raw(), 'reset', array( 'currency' => 'USD' ) );
+		}
+	}
+
+	/**
+	 * Payment deleted, row included, while the refund of a split half waits for the lock.
+	 */
+	public function test_split_refund_after_a_hard_delete_during_the_wait_pays_nothing() {
+		$orders = $this->split( $this->full_payment( 'EUR', 'USD', 100.0, 108.0, true ), 100.0 );
+		$tx     = (int) $orders[0]->get_transaction_id();
+		$delete = function ( $timeout ) use ( &$delete, $tx ) {
+			remove_filter( 'woo_wallet_db_lock_timeout', $delete );
+			$this->assertTrue( woo_wallet()->wallet->delete_transaction( $tx, true ) );
+			return $timeout;
+		};
+		add_filter( 'woo_wallet_db_lock_timeout', $delete );
+		$this->assertFalse( woo_wallet()->wallet->refund_order_to_wallet( $orders[1], 50, 'x' ) );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * A plugin that throws on the staff note does not undo the refund.
+	 */
+	public function test_throwing_note_listener_does_not_undo_the_refund() {
+		$order = $this->set_order_total( $this->full_payment( 'EUR', 'USD', 100.0, 108.0, true ), 40 );
+		$throw = function ( $data ) {
+			if ( false !== strpos( $data['comment_content'], 'the total of this order is now' ) ) {
+				throw new Exception( 'boom' );
+			}
+			return $data;
+		};
+		add_filter( 'woocommerce_new_order_note_data', $throw );
+		$this->refund( $order, 40 );
+		remove_filter( 'woocommerce_new_order_note_data', $throw );
+		$this->assertCount( 1, wc_get_order( $order->get_id() )->get_refunds() );
+		$this->assertEqualsWithDelta( 135.2, $this->raw(), 0.001 );
 	}
 }
