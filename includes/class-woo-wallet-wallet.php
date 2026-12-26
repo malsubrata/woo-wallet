@@ -1660,6 +1660,29 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		}
 
 		/**
+		 * Block checkout or express pay after a decline in classic checkout: hand it the same
+		 * order. It only looks at its own draft, so it would open a second order with the share of
+		 * the first. Runs before the totals; drop_stale_cart_share() then judges the order.
+		 *
+		 * @param WC_Customer     $customer customer.
+		 * @param WP_REST_Request $request  request.
+		 * @return void
+		 * @throws \Automattic\WooCommerce\StoreApi\Exceptions\RouteException When another request is paying the order.
+		 * @since 1.7.7
+		 */
+		public function resume_cart_share_order( $customer, $request ): void {
+			$share = $request['id'] ? null : $this->get_applied_cart_share(); // With an id: order-pay.
+			if ( ! $share || absint( wc()->session->get( 'store_api_draft_order' ) ) === $share['order_id'] ) {
+				return;
+			}
+			// Read again under the lock: a classic click still running may just have paid it.
+			if ( ! $this->lock_order_for_payment( $share['order_id'] ) || ! WOO_Wallet_Helper::get_order_for_update( $share['order_id'] ) || ! $this->get_applied_cart_share() ) {
+				throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException( 'woo_wallet_partial_payment_changed', esc_html( $this->get_partial_payment_stop_message( 'busy:' ) ), 409 );
+			}
+			wc()->session->set( 'store_api_draft_order', $share['order_id'] );
+		}
+
+		/**
 		 * Drop the cart share when checkout would open a new order instead of resuming the one
 		 * holding it (total, coupon or address changed), and price the cart again without it.
 		 *
@@ -1692,7 +1715,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			}
 			// The block checkout also refuses an order whose address or coupons changed.
 			$trait = '\Automattic\WooCommerce\StoreApi\Utilities\DraftOrderTrait';
-			if ( 'store-api' !== $order->get_created_via() || ! trait_exists( $trait ) || ! method_exists( $trait, 'is_valid_draft_order' ) ) {
+			if ( absint( wc()->session->get( 'store_api_draft_order' ) ) !== $order->get_id() || ! trait_exists( $trait ) || ! method_exists( $trait, 'is_valid_draft_order' ) ) {
 				return true;
 			}
 			$draft = new class() {

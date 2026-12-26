@@ -534,4 +534,79 @@ class Test_Partial_Payment_Declined_Retry extends WP_UnitTestCase {
 		set_query_var( 'order-pay', '' );
 		$this->assertTrue( $available, '130 - 80 = 50 pays the remaining 20.' );
 	}
+
+	/**
+	 * Declined in one checkout, retried in the other (a store with both, or express pay): the
+	 * same order again, unless the block checkout refuses its address.
+	 *
+	 * @dataProvider switches
+	 * @param string $first    first route.
+	 * @param string $second   second route.
+	 * @param float  $balance  balance.
+	 * @param float  $price    cart total.
+	 * @param string $postcode postcode on the second route.
+	 * @param float  $charge   charge on the second route.
+	 */
+	public function test_retry_in_the_other_checkout( $first, $second, $balance, $price, $postcode, $charge ) {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		update_option( 'woocommerce_tax_based_on', 'billing' );
+		$this->open_cart( $balance, 80.0, $price );
+		$this->place_order( $first );
+		$this->place_order( $second, $postcode );
+		$this->place_order( $second, $postcode );
+		$this->assertSame( array( $price - 80.0, $charge, $charge ), self::$charged );
+		$this->assertEqualsWithDelta( $balance - 80.0, $this->raw(), 0.01, 'Taken once.' );
+		$this->assertCount( $charge === $price ? 2 : 1, $this->orders() );
+	}
+
+	/**
+	 * First route, second route, balance, price, postcode, second charge.
+	 *
+	 * @return array
+	 */
+	public function switches() {
+		return array(
+			'classic, block, wallet empty'            => array( 'classic', 'store_api', 80.0, 100.0, '90210', 20.0 ),
+			'classic, block, wallet not empty'        => array( 'classic', 'store_api', 160.0, 200.0, '90210', 120.0 ),
+			'classic, block, new address'             => array( 'classic', 'store_api', 80.0, 100.0, '90001', 100.0 ),
+			'classic, block, new address, not empty'  => array( 'classic', 'store_api', 160.0, 200.0, '90001', 200.0 ),
+			'block, classic, wallet empty'            => array( 'store_api', 'classic', 80.0, 100.0, '90210', 20.0 ),
+			'block, classic, wallet not empty'        => array( 'store_api', 'classic', 160.0, 200.0, '90210', 120.0 ),
+		);
+	}
+
+	/**
+	 * A classic click is still paying the order when the block checkout arrives: no second order
+	 * and no second charge, whether the order is still locked or was just paid.
+	 */
+	public function test_other_checkout_waits_for_the_first() {
+		if ( ! method_exists( \Automattic\WooCommerce\StoreApi\Utilities\OrderController::class, 'lock_order' ) ) {
+			$this->markTestSkipped( 'WooCommerce 11.3+' );
+		}
+		$prefix = ( new ReflectionClassConstant( \Automattic\WooCommerce\StoreApi\Utilities\OrderController::class, 'ORDER_LOCK_OPTION_PREFIX' ) )->getValue();
+		foreach ( array( 'locked', 'paid' ) as $case ) {
+			self::$charged = array();
+			$this->user_id = self::factory()->user->create( array( 'role' => 'customer' ) );
+			$this->open_cart( 160.0, 80.0, 200.0 );
+			$this->place_order( 'classic' );
+			$id = $this->orders()[0]->get_id();
+			if ( 'locked' === $case ) {
+				delete_option( $prefix . $id );
+				add_option( $prefix . $id, number_format( microtime( true ) + 60, 6, '.', '' ), '', false );
+			}
+			$during = function ( $timeout, $order_id = 0 ) use ( $case, $id ) {
+				if ( 'paid' === $case && absint( $order_id ) === $id && wc_get_order( $id )->needs_payment() ) {
+					wc_get_order( $id )->payment_complete( 'ch_1' );
+				}
+				return 0;
+			};
+			add_filter( 'woo_wallet_db_lock_timeout', $during, 10, 2 );
+			$this->place_order( 'store_api' );
+			remove_filter( 'woo_wallet_db_lock_timeout', $during, 10 );
+
+			$this->assertSame( array( 120.0 ), self::$charged, $case );
+			$this->assertEqualsWithDelta( 80.0, $this->raw(), 0.01, $case );
+			$this->assertCount( 1, $this->orders(), $case );
+		}
+	}
 }
