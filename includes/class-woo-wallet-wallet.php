@@ -1619,7 +1619,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 */
 		public function get_order_coupon_cashback_amount( $order, ?float $credited = null ): float {
 			if ( 'yes' === woo_wallet()->settings_api->get_option( 'woo_wallet_legacy_coupon_cashback_total_mutation', '_wallet_settings_credit', 'no' ) ) {
-				// Legacy path: trust the checkout-frozen meta value.
+				// Upgraded through 1.6.1: credit the amount stored at checkout. The setting's name is
+				// from when it also chose how the checkout charged it: always a fee line since 1.7.7.
 				$amount = (float) $order->get_meta( '_coupon_cashback_amount' );
 			} else {
 				// R7 path: recompute from the live order's coupons so order edits are reflected;

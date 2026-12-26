@@ -30,13 +30,6 @@ if ( ! class_exists( 'Woo_Wallet_Frontend' ) ) {
 		private $store_api_pay_order_id = 0;
 
 		/**
-		 * Order totals after keep_coupon_cashback_charge(), by order id: not raised twice in a request.
-		 *
-		 * @var float[]
-		 */
-		private $recharged_totals = array();
-
-		/**
 		 * Main instance
 		 *
 		 * @return class object
@@ -853,8 +846,6 @@ JS;
 			// Only an order that was charged before: a new one gets its charge when it is placed.
 			if ( $order instanceof WC_Order && WC()->cart && $order->get_meta( '_coupon_cashback_amount' ) ) {
 				$this->charge_coupon_cashback( $order );
-				$order->save();
-				$this->recharged_totals[ $order->get_id() ] = (float) $order->get_total( 'edit' );
 			}
 		}
 
@@ -901,33 +892,24 @@ JS;
 				// Always snapshot the coupon cashback amount for the credit-time recompute fallback.
 				WOO_Wallet_Helper::update_order_meta_data( $order, '_coupon_cashback_amount', $_coupon_cashback_amount );
 
-				// R7: the legacy discount_total/total mutation was replaced with a non-discount
-				// fee item so reportable order totals are not rewritten. Existing upgraded sites
-				// may have woo_wallet_legacy_coupon_cashback_total_mutation=yes (set by 1.6.1
-				// migration) and retain the old behaviour via the flag below.
-				$legacy_mutation = woo_wallet()->settings_api->get_option( 'woo_wallet_legacy_coupon_cashback_total_mutation', '_wallet_settings_credit', 'no' );
-				if ( 'yes' === $legacy_mutation ) {
-					$recharged = $this->recharged_totals[ $order->get_id() ] ?? null;
-					if ( null !== $recharged && abs( (float) $order->get_total( 'edit' ) - $recharged ) < 1e-6 ) {
-						return; // keep_coupon_cashback_charge() raised this total earlier in the same click.
-					}
-					// Legacy path preserved for upgraded sites.
-					$discount_total  = $order->get_discount_total( 'edit' );
-					$discount_total -= $_coupon_cashback_amount;
-					$order->set_discount_total( $discount_total );
-					$order->set_total( $order->get_total( 'edit' ) + $_coupon_cashback_amount );
+				// A fee line on every store (1.7.7), not a discount: it survives a recalculation of
+				// the order. Stores upgraded through 1.6.1 had the order total raised instead, and
+				// lost the charge whenever WooCommerce rebuilt the total from the lines.
+				$fee = new WC_Order_Item_Fee();
+				$fee->set_name( __( 'Wallet Cashback (coupon)', 'woo-wallet' ) );
+				$fee->set_amount( $_coupon_cashback_amount );
+				$fee->set_total( $_coupon_cashback_amount );
+				$fee->set_tax_class( '' );
+				$fee->set_tax_status( 'none' );
+				$fee->update_meta_data( '_wc_wallet_cashback_fee', '1' );
+				$order->add_item( $fee );
+				// Classic checkout already took the cart total, which holds the charge. Rebuilding it from
+				// the lines would drop what another plugin changed on that total only (a gift card).
+				// Block checkout always totals the lines, so it is rebuilt there.
+				if ( doing_action( 'woocommerce_checkout_order_processed' ) && abs( (float) $order->get_total( 'edit' ) - (float) WC()->cart->get_total( 'edit' ) ) < 0.5 * 10 ** -wc_get_price_decimals() ) {
+					$order->save();
 				} else {
-					// New path: attach a non-discount fee item so the total reflects the
-					// cashback amount without rewriting discount_total / order total fields.
-					$fee = new WC_Order_Item_Fee();
-					$fee->set_name( __( 'Wallet Cashback (coupon)', 'woo-wallet' ) );
-					$fee->set_amount( $_coupon_cashback_amount );
-					$fee->set_total( $_coupon_cashback_amount );
-					$fee->set_tax_class( '' );
-					$fee->set_tax_status( 'none' );
-					$fee->update_meta_data( '_wc_wallet_cashback_fee', '1' );
-					$order->add_item( $fee );
-					$order->calculate_totals( false );
+					$order->calculate_totals( false ); // Saves.
 				}
 			}
 		}

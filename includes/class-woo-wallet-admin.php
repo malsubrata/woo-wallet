@@ -1483,7 +1483,7 @@ if ( ! class_exists( 'Woo_Wallet_Admin' ) ) {
 						echo wp_kses_post(
 							sprintf(
 								/* translators: 1: settings page link open, 2: settings page link close */
-								__( '<strong>TeraWallet 1.6.1:</strong> Coupon cashback is now recomputed from the live order at credit time rather than trusting the checkout-frozen meta. For upgraded sites the legacy discount_total/total mutation is preserved via an internal flag. %1$sReview your cashback settings.%2$s', 'woo-wallet' ),
+								__( '<strong>TeraWallet:</strong> Coupon cashback is now charged on new orders as a separate fee line, and the coupon stays in the order discount. %1$sReview your cashback settings.%2$s', 'woo-wallet' ),
 								'<a href="' . esc_url( $settings_url ) . '">',
 								'</a>'
 							)

@@ -794,4 +794,123 @@ class Test_Partial_Payment_Declined_Retry extends WP_UnitTestCase {
 		wc_get_order( $order->get_id() )->update_status( 'completed' );
 		$this->assertEqualsWithDelta( 50.0, $this->raw(), 0.01 );
 	}
+
+	/**
+	 * Unpaid order with a cashback coupon, from the block checkout.
+	 *
+	 * @param string $legacy   woo_wallet_legacy_coupon_cashback_total_mutation.
+	 * @param string $currency active currency.
+	 * @param bool   $both     Also apply the second coupon.
+	 * @return string Code of the second coupon: 5% off, no cashback, twice per customer.
+	 */
+	private function declined_with_cashback_coupon( $legacy, $currency, $both = false ) {
+		self::$active = $currency;
+		update_option( '_wallet_settings_credit', array( 'process_cashback_status' => array( 'completed' ), 'woo_wallet_legacy_coupon_cashback_total_mutation' => $legacy ) );
+		$codes = array();
+		foreach ( array( 10, 5 ) as $percent ) {
+			$coupon = new WC_Coupon();
+			$coupon->set_code( 'line' . wp_rand() );
+			$coupon->set_discount_type( 'percent' );
+			$coupon->set_amount( $percent );
+			$coupon->set_usage_limit_per_user( 5 === $percent ? 2 : 0 );
+			$coupon->save();
+			update_post_meta( $coupon->get_id(), '_is_coupon_cashback', 10 === $percent ? 'yes' : 'no' );
+			$codes[] = $coupon->get_code();
+		}
+		$this->open_cart( 50.0, 0, 100.0 * self::$rates[ $currency ] );
+		update_wallet_partial_payment_session( 0 );
+		WC()->cart->apply_coupon( $codes[0] );
+		if ( $both ) {
+			WC()->cart->apply_coupon( $codes[1] );
+		}
+		WC()->cart->calculate_totals();
+		$this->place_order( 'store_api' );
+		return $codes[1];
+	}
+
+	/**
+	 * Every store: the charge is a fee line, the coupon stays in the discount, and any
+	 * recalculation of the order (WooCommerce's pay-for-order API does one) keeps the total.
+	 *
+	 * @dataProvider cashback_charges
+	 *
+	 * @param string $legacy   woo_wallet_legacy_coupon_cashback_total_mutation.
+	 * @param string $currency active currency at checkout.
+	 * @param string $later    active currency when paid.
+	 */
+	public function test_pay_for_order_api_charges_the_coupon_cashback( $legacy, $currency, $later ) {
+		$rate = self::$rates[ $currency ];
+		$this->declined_with_cashback_coupon( $legacy, $currency );
+		$order = wc_get_order( $this->orders()[0]->get_id() );
+		$this->assertCount( 1, $order->get_fees() );
+		$this->assertEqualsWithDelta( 10.0 * $rate, (float) $order->get_discount_total(), 0.01 );
+
+		$request = new WP_REST_Request( 'POST', '/wc/store/v1/checkout/' . $order->get_id() );
+		$request->set_header( 'Nonce', wp_create_nonce( 'wc_store_api' ) );
+		$request->set_body_params(
+			array(
+				'key'             => $order->get_order_key(),
+				'billing_email'   => $order->get_billing_email(),
+				'payment_method'  => 'cheque',
+				'billing_address' => array_merge( $order->get_address( 'billing' ), array( 'email' => $order->get_billing_email() ) ),
+			)
+		);
+		rest_do_request( $request );
+		$this->assertCount( 2, self::$charged, 'The API reached the gateway.' );
+		$this->assertEqualsWithDelta( array( 100.0 * $rate, 100.0 * $rate ), self::$charged, 0.01 );
+
+		self::$active = $later;
+		wc_get_order( $order->get_id() )->payment_complete( 'ok' );
+		wc_get_order( $order->get_id() )->update_status( 'completed' );
+		$this->assertEqualsWithDelta( 60.0, $this->raw(), 0.01, '50 and the 10 cashback.' );
+	}
+
+	/**
+	 * A second coupon is refused at the next click, and WooCommerce rebuilds the order without
+	 * it: the cashback coupon is still charged.
+	 *
+	 * @dataProvider cashback_charges
+	 *
+	 * @param string $legacy   woo_wallet_legacy_coupon_cashback_total_mutation.
+	 * @param string $currency active currency.
+	 */
+	public function test_refused_second_coupon_keeps_the_coupon_cashback_charge( $legacy, $currency ) {
+		$second = new WC_Coupon( $this->declined_with_cashback_coupon( $legacy, $currency, true ) );
+		$second->increase_usage_count( 'a@example.com' ); // As a guest: the cart does not count it, the order does.
+		$data = $this->place_order( 'store_api' );
+		$this->assertSame( 'woocommerce_rest_cart_coupon_errors', $data['code'] ?? '', 'Refused on the order.' );
+		$this->assertCount( 1, self::$charged, 'Refused before the gateway.' );
+		$this->assertCount( 1, $this->orders() );
+		$order = wc_get_order( $this->orders()[0]->get_id() );
+		$this->assertCount( 1, $order->get_coupon_codes() );
+		$this->assertEqualsWithDelta( 100.0 * self::$rates[ $currency ], (float) $order->get_total(), 0.01 );
+	}
+
+	/**
+	 * Classic checkout, and another plugin takes a gift card off the cart total only: the charge
+	 * is added without rebuilding the total, so the customer pays what was shown.
+	 *
+	 * @dataProvider cashback_charges
+	 *
+	 * @param string $legacy   woo_wallet_legacy_coupon_cashback_total_mutation.
+	 * @param string $currency active currency.
+	 */
+	public function test_classic_checkout_with_a_cashback_coupon_charges_the_shown_total( $legacy, $currency ) {
+		$rate = self::$rates[ $currency ];
+		$gift = function ( $total ) use ( $rate ) {
+			return $total - 20.0 * $rate;
+		};
+		$this->declined_with_cashback_coupon( $legacy, $currency );
+		foreach ( $this->orders() as $order ) {
+			$order->delete( true );
+		}
+		self::$charged = array();
+		add_filter( 'woocommerce_calculated_total', $gift );
+		WC()->cart->calculate_totals();
+		$this->place_order( 'classic' );
+		$this->place_order( 'classic' );
+		remove_filter( 'woocommerce_calculated_total', $gift );
+		$this->assertEqualsWithDelta( array( 80.0 * $rate, 80.0 * $rate ), self::$charged, 0.01 );
+		$this->assertCount( 1, $this->orders()[0]->get_fees() );
+	}
 }
