@@ -149,7 +149,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				$this->wallet_balance = (float) apply_filters( 'woo_wallet_current_balance', $this->wallet_balance, $this->user_id, $balance_currency );
 				$this->wallet_balance = $this->clamp_to_ledger( $this->wallet_balance, $raw_balance, $balance_currency, $mode );
 			}
-			return 'view' === $context ? wc_price( $this->wallet_balance, woo_wallet_wc_price_args( $this->user_id, array( 'currency' => $balance_currency ) ) ) : $this->floor_to_price_decimals( $this->wallet_balance );
+			return 'view' === $context ? wc_price( $this->floor_to_price_decimals( $this->wallet_balance ), woo_wallet_wc_price_args( $this->user_id, array( 'currency' => $balance_currency ) ) ) : $this->floor_to_price_decimals( $this->wallet_balance );
 		}
 
 		/**
