@@ -264,7 +264,7 @@ if ( ! class_exists( 'Woo_Wallet_Ajax' ) ) {
 					woo_wallet()->wallet->note_unmatched_partial_payment( $order );
 					woo_wallet()->wallet->mark_partial_payment_refunded( $order );
 					$order->delete_meta_data( '_partial_pay_through_wallet_compleate' );
-					$order->save();
+					WOO_Wallet_Helper::save_order_money_state( $order );
 					wp_send_json( $response );
 				}
 
@@ -279,7 +279,9 @@ if ( ! class_exists( 'Woo_Wallet_Ajax' ) ) {
 				woo_wallet()->wallet->mark_partial_payment_refunded( $order );
 				$order->update_meta_data( '_woo_wallet_partial_refunded_total', $already_refunded + $refund_gross );
 				$order->delete_meta_data( '_partial_pay_through_wallet_compleate' );
-				$order->save();
+				if ( ! WOO_Wallet_Helper::save_order_claim( $order ) ) {
+					wp_send_json( $response );
+				}
 
 				$transaction_id = woo_wallet()->wallet->credit(
 					$order->get_customer_id(),
@@ -295,7 +297,8 @@ if ( ! class_exists( 'Woo_Wallet_Ajax' ) ) {
 					$response['success'] = true;
 					/* translators: wallet amount */
 					$order->add_order_note( sprintf( __( '%s refunded to customer wallet', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $refund_gross, $order, $owed['currency'] ) ) );
-					WOO_Wallet_Helper::update_order_meta_data( $order, '_partial_payment_refund_id', $transaction_id );
+					WOO_Wallet_Helper::update_order_meta_data( $order, '_partial_payment_refund_id', $transaction_id, false );
+					WOO_Wallet_Helper::save_order_money_state( $order );
 					do_action( 'woo_wallet_partial_order_refunded', $order_id, $transaction_id );
 				} else {
 					$order->add_order_note( __( 'Wallet partial refund was claimed but the credit failed. Manual review required.', 'woo-wallet' ) );

@@ -197,6 +197,103 @@ class WOO_Wallet_Helper {
 	}
 
 	/**
+	 * Save what an order records about wallet money: the id of a debit or credit just made, or
+	 * the claim made before one. Never throws.
+	 *
+	 * WC_Order::save() stores nothing when another plugin's before-save hook throws (it swallows
+	 * an Exception, an Error escapes), and the next attempt moved the money again (1.7.7). So the
+	 * meta is stored first, without that hook, and the props directly if save() did not get to them.
+	 *
+	 * Afterwards $order has the meta that is really stored. A caller that makes a claim reads it
+	 * back, and moves no money without it.
+	 *
+	 * Not for an order with a status change pending: the direct update would skip its hooks.
+	 *
+	 * @since 1.7.7
+	 * @param WC_Order $order Order.
+	 * @return void
+	 */
+	public static function save_order_money_state( $order ): void {
+		$steps = array(
+			function () use ( $order ) {
+				$order->save_meta_data();
+			},
+			function () use ( $order ) {
+				$order->save();
+			},
+			function () use ( $order ) {
+				if ( $order->get_changes() ) {
+					$order->get_data_store()->update( $order );
+				}
+			},
+			// Last: an interrupted delete leaves the deleted row in memory, and a later value for
+			// that key would update a row that is gone.
+			function () use ( $order ) {
+				$order->read_meta_data( true );
+			},
+		);
+		foreach ( $steps as $step ) {
+			try {
+				$step();
+			} catch ( Throwable $e ) {
+				wc_get_logger()->error( sprintf( 'Order #%d: another plugin failed while the wallet data was saved: %s in %s:%d', $order->get_id(), $e->getMessage(), $e->getFile(), $e->getLine() ), array( 'source' => 'woo-wallet' ) );
+			}
+		}
+	}
+
+	/**
+	 * Save the claim an order makes before wallet money moves: all of it or nothing. Never throws.
+	 *
+	 * @since 1.7.7
+	 * @param WC_Order $order Order with the claim set, not saved yet.
+	 * @return bool False: the claim was undone and staff told. The caller must move no money.
+	 */
+	public static function save_order_claim( $order ): bool {
+		$before = self::get_order_for_update( $order->get_id() );
+		$wanted = self::get_claim_meta( $order );
+		self::save_order_money_state( $order );
+		$stored = self::get_claim_meta( $order );
+		if ( $wanted === $stored ) {
+			return true;
+		}
+		try {
+			// Only what changed: some keys have several rows, and update_meta_data() keeps one.
+			$old = $before ? self::get_claim_meta( $before ) : $stored;
+			foreach ( array_keys( $old + $stored ) as $key ) {
+				if ( ! isset( $old[ $key ] ) ) {
+					$order->delete_meta_data( $key );
+				} elseif ( ! isset( $stored[ $key ] ) || $old[ $key ] !== $stored[ $key ] ) {
+					$order->update_meta_data( $key, $before->get_meta( $key ) );
+				}
+			}
+			self::save_order_money_state( $order );
+			$order->add_order_note( __( 'The wallet was not changed, because this could not be recorded on the order. Check the WooCommerce log, then adjust the wallet by hand if needed.', 'woo-wallet' ) );
+		} catch ( Throwable $e ) {
+			wc_get_logger()->error( sprintf( 'Order #%d: refused wallet claim not undone or noted: %s', $order->get_id(), $e->getMessage() ), array( 'source' => 'woo-wallet' ) );
+		}
+		return false;
+	}
+
+	/**
+	 * The order meta that claims write, as text, so that set and stored values compare. Not all
+	 * wallet meta: `_woo_wallet_started_share` and the `_noted` flags are written without the lock.
+	 *
+	 * @since 1.7.7
+	 * @param WC_Order $order Order.
+	 * @return array<string, string[]> Values by key.
+	 */
+	private static function get_claim_meta( $order ): array {
+		$values = array();
+		foreach ( $order->get_meta_data() as $meta ) {
+			if ( preg_match( '/^_(partial_pay|woo_wallet_partial_refund|woo_wallet_partial_payment_(refunded|cancel_reversed)|wc_wallet_topup_revers(ed_|al_closed|al_shortfall))/', $meta->key ) ) {
+				$values[ $meta->key ][] = (string) maybe_serialize( $meta->value );
+			}
+		}
+		ksort( $values );
+		return $values;
+	}
+
+	/**
 	 * Save order meta data.
 	 *
 	 * @param WC_Order|int $order order.

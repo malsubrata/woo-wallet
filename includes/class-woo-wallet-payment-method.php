@@ -216,7 +216,7 @@ if ( class_exists( 'WC_Payment_Gateway' ) ) {
 				if ( $wallet_response ) {
 					// Saved before the action: a listener that throws must not lose the proof of payment.
 					$order->set_transaction_id( $wallet_response );
-					$order->save();
+					WOO_Wallet_Helper::save_order_money_state( $order );
 					update_wallet_transaction_meta( $wallet_response, '_order_payment_order_id', $order->get_id(), $payer_id );
 					if ( $paid_again ) {
 						woo_wallet()->wallet->note_paid_again( $order );
