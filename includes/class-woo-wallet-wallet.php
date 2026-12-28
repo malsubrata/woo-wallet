@@ -533,7 +533,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		public function note_paid_again( $order ): void {
 			try {
 				if ( (float) $order->get_total_refunded() > 0 ) {
-					$order->add_order_note( __( 'This order was paid with the wallet again after an earlier wallet payment was refunded. WooCommerce still counts the earlier refund, so it may refuse to refund this payment. To refund it, first delete the earlier refund from this order.', 'woo-wallet' ) );
+					WOO_Wallet_Helper::add_wallet_order_note( $order, __( 'This order was paid with the wallet again after an earlier wallet payment was refunded. WooCommerce still counts the earlier refund, so it may refuse to refund this payment. To refund it, first delete the earlier refund from this order.', 'woo-wallet' ) );
 				}
 			} catch ( Throwable $e ) {
 				wc_get_logger()->error( sprintf( 'Order #%d: paid-again note not added (%s).', $order->get_id(), $e->getMessage() ), array( 'source' => 'woo-wallet' ) );
@@ -853,7 +853,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					return;
 				}
 				/* translators: 1: amount the wallet paid, 2: current order total */
-				$order->add_order_note( sprintf( __( 'The wallet paid %1$s, but the total of this order is now %2$s. Only the refunded amount was returned to the wallet. If the order was split, the rest belongs to the other order: refund it there. Otherwise, if the customer is owed the difference, credit their wallet by hand.', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $paid, $order ), WOO_Wallet_Helper::order_note_price( $total, $order ) ) );
+				WOO_Wallet_Helper::add_wallet_order_note( $order, sprintf( __( 'The wallet paid %1$s, but the total of this order is now %2$s. Only the refunded amount was returned to the wallet. If the order was split, the rest belongs to the other order: refund it there. Otherwise, if the customer is owed the difference, credit their wallet by hand.', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $paid, $order ), WOO_Wallet_Helper::order_note_price( $total, $order ) ) );
 			} catch ( Throwable $e ) {
 				wc_get_logger()->error( sprintf( 'Order #%d: refund note not added (%s).', $order->get_id(), $e->getMessage() ), array( 'source' => 'woo-wallet' ) );
 			}
@@ -1256,7 +1256,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			// Reopened after reverse_topup() took the top-up back: no automatic re-credit.
 			if ( $order->get_meta( '_wc_wallet_topup_reversal_closed' ) ) {
 				$order->delete_meta_data( '_wc_wallet_topup_reversal_closed' );
-				$order->add_order_note( __( 'Wallet top-up was taken back when this order was refunded or cancelled. It is not credited again automatically; credit the customer\'s wallet by hand if needed.', 'woo-wallet' ) );
+				WOO_Wallet_Helper::add_wallet_order_note( $order, __( 'Wallet top-up was taken back when this order was refunded or cancelled. It is not credited again automatically; credit the customer\'s wallet by hand if needed.', 'woo-wallet' ) );
 				$order->save();
 				return;
 			}
@@ -1267,7 +1267,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			if ( in_array( $order->get_payment_method(), $credit_on_completed, true ) && ! $order->has_status( 'completed' ) && ! $order->get_meta( '_wc_wallet_purchase_credited' ) ) {
 				if ( ! $order->get_meta( '_wc_wallet_topup_awaiting_completion' ) ) {
 					WOO_Wallet_Helper::update_order_meta_data( $order, '_wc_wallet_topup_awaiting_completion', true );
-					$order->add_order_note( __( 'Wallet top-up not credited yet: cash on delivery. It will be credited when you mark this order Completed after you receive the payment.', 'woo-wallet' ) );
+					WOO_Wallet_Helper::add_wallet_order_note( $order, __( 'Wallet top-up not credited yet: cash on delivery. It will be credited when you mark this order Completed after you receive the payment.', 'woo-wallet' ) );
 				}
 				return;
 			}
@@ -1301,7 +1301,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				// Before the charge: a fixed charge that cannot be converted must not decide the amount.
 				if ( $recharge_amount > 0 && $this->is_unpriceable_inflow( $order ) ) {
 					// Not marked credited: retried on the next paid transition once the rate is back.
-					$order->add_order_note( self::unpriceable_currency_message( $order->get_currency( 'edit' ) ) );
+					WOO_Wallet_Helper::add_wallet_order_note( $order, self::unpriceable_currency_message( $order->get_currency( 'edit' ) ) );
 					return;
 				}
 				if ( 'on' === woo_wallet()->settings_api->get_option( 'is_enable_gateway_charge', '_wallet_settings_general', 'off' ) ) {
@@ -1321,7 +1321,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				// transition does not retry, and skip the empty ledger row and its email.
 				if ( $recharge_amount <= 0 ) {
 					WOO_Wallet_Helper::update_order_meta_data( $order, '_wc_wallet_purchase_credited', true );
-					$order->add_order_note( __( 'Top-up collected no wallet value; nothing credited.', 'woo-wallet' ) );
+					WOO_Wallet_Helper::add_wallet_order_note( $order, __( 'Top-up collected no wallet value; nothing credited.', 'woo-wallet' ) );
 					return;
 				}
 				$transaction_id = $this->credit(
@@ -1414,7 +1414,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			$lock_timeout = (int) apply_filters( 'woo_wallet_db_lock_timeout', 5, $order->get_customer_id() );
 			$got_lock     = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $lock_name, $lock_timeout ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
 			if ( '1' !== $got_lock && 1 !== $got_lock ) {
-				$order->add_order_note( $this->topup_reversal_skipped_note() );
+				WOO_Wallet_Helper::add_wallet_order_note( $order, $this->topup_reversal_skipped_note() );
 				return;
 			}
 
@@ -1429,7 +1429,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					// Legacy order without the credit id, credit row deleted, or customer changed. Say so once.
 					if ( ! $order->get_meta( '_wc_wallet_topup_reversal_no_credit_noted' ) ) {
 						$order->update_meta_data( '_wc_wallet_topup_reversal_no_credit_noted', 1 );
-						$order->add_order_note( __( 'Wallet top-up not taken back: no wallet credit for this order was found for its customer. If the wallet was credited, take it back by hand.', 'woo-wallet' ) );
+						WOO_Wallet_Helper::add_wallet_order_note( $order, __( 'Wallet top-up not taken back: no wallet credit for this order was found for its customer. If the wallet was credited, take it back by hand.', 'woo-wallet' ) );
 						$order->save();
 					}
 					return;
@@ -1490,7 +1490,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				$user_lock    = 'woo_wallet_lock_user_' . $customer_id . ( $per_currency ? '_' . $credit->currency : '' );
 				$got_lock     = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $user_lock, $lock_timeout ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
 				if ( '1' !== $got_lock && 1 !== $got_lock ) {
-					$order->add_order_note( $this->topup_reversal_skipped_note() );
+					WOO_Wallet_Helper::add_wallet_order_note( $order, $this->topup_reversal_skipped_note() );
 					return;
 				}
 				try {
@@ -1539,7 +1539,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 							$order->update_meta_data( '_wc_wallet_topup_reversed_refunds', $done_refunds );
 							WOO_Wallet_Helper::save_order_money_state( $order );
 							/* translators: %s: amount */
-							$order->add_order_note( sprintf( __( 'Wallet top-up refund: could not take %s back from the wallet. Check the wallet by hand.', 'woo-wallet' ), $price( $due ) ) );
+							WOO_Wallet_Helper::add_wallet_order_note( $order, sprintf( __( 'Wallet top-up refund: could not take %s back from the wallet. Check the wallet by hand.', 'woo-wallet' ), $price( $due ) ) );
 							return;
 						}
 					}
@@ -1549,10 +1549,10 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 
 				if ( $missing > 0 ) {
 					/* translators: 1: amount taken back, 2: amount due, 3: amount already spent */
-					$order->add_order_note( sprintf( __( 'Wallet top-up refund: took back %1$s of %2$s from the wallet. The customer had already spent %3$s.', 'woo-wallet' ), $price( $debit ), $price( $due ), $price( $missing ) ) );
+					WOO_Wallet_Helper::add_wallet_order_note( $order, sprintf( __( 'Wallet top-up refund: took back %1$s of %2$s from the wallet. The customer had already spent %3$s.', 'woo-wallet' ), $price( $debit ), $price( $due ), $price( $missing ) ) );
 				} else {
 					/* translators: %s: amount */
-					$order->add_order_note( sprintf( __( 'Wallet top-up refund: %s taken back from the customer\'s wallet.', 'woo-wallet' ), $price( $debit ) ) );
+					WOO_Wallet_Helper::add_wallet_order_note( $order, sprintf( __( 'Wallet top-up refund: %s taken back from the customer\'s wallet.', 'woo-wallet' ), $price( $debit ) ) );
 				}
 			} finally {
 				$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
@@ -1650,7 +1650,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				if ( $this->is_unpriceable_inflow( $order ) ) {
 					// Not credited, not marked: retried on a later status change. One note per order.
 					if ( ! $order->get_meta( '_woo_wallet_cashback_unpriceable_noted' ) ) {
-						$order->add_order_note( self::unpriceable_currency_message( $order->get_currency( 'edit' ) ) );
+						WOO_Wallet_Helper::add_wallet_order_note( $order, self::unpriceable_currency_message( $order->get_currency( 'edit' ) ) );
 						WOO_Wallet_Helper::update_order_meta_data( $order, '_woo_wallet_cashback_unpriceable_noted', true );
 					}
 					return;
@@ -2346,7 +2346,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					if ( $partial_payment_amount > 0 && ! $locked_order->get_meta( '_woo_wallet_partial_payment_redebit_refused' ) ) {
 						$locked_order->update_meta_data( '_woo_wallet_partial_payment_redebit_refused', 1 );
 						$locked_order->save();
-						$locked_order->add_order_note( __( 'The wallet amount on this order was already refunded to the wallet, so it was not taken again. Held for review.', 'woo-wallet' ) );
+						WOO_Wallet_Helper::add_wallet_order_note( $locked_order, __( 'The wallet amount on this order was already refunded to the wallet, so it was not taken again. Held for review.', 'woo-wallet' ) );
 					}
 					return;
 				}
@@ -2396,7 +2396,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 						WOO_Wallet_Helper::save_order_money_state( $locked_order );
 					}
 					/* translators: wallet amount */
-					$locked_order->add_order_note( sprintf( __( '%s paid through wallet', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $partial_payment_amount, $locked_order ) ) );
+					WOO_Wallet_Helper::add_wallet_order_note( $locked_order, sprintf( __( '%s paid through wallet', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $partial_payment_amount, $locked_order ) ) );
 					$debited = true;
 					do_action( 'woo_wallet_partial_payment_completed', $transaction_id, $locked_order );
 				} else {
@@ -2420,7 +2420,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 						// Before the gateway: the caller stops the payment. Stays payable, because
 						// WooCommerce answers the next click on an on-hold order with "order received".
 						$locked_order->save();
-						$locked_order->add_order_note( $fail_note . ' ' . __( 'The payment was stopped.', 'woo-wallet' ) );
+						WOO_Wallet_Helper::add_wallet_order_note( $locked_order, $fail_note . ' ' . __( 'The payment was stopped.', 'woo-wallet' ) );
 					} else {
 						$locked_order->update_status( 'on-hold', $fail_note . ' ' . __( 'Held for review.', 'woo-wallet' ) . ' ' );
 					}
@@ -2508,7 +2508,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					$target->update_meta_data( '_woo_wallet_partial_payment_review_released', $state );
 				}
 				$target->save();
-				$target->add_order_note( __( 'The wallet amount on this order was not fully paid from the wallet. Released by a manual status change.', 'woo-wallet' ) );
+				WOO_Wallet_Helper::add_wallet_order_note( $target, __( 'The wallet amount on this order was not fully paid from the wallet. Released by a manual status change.', 'woo-wallet' ) );
 				return;
 			}
 			$target->update_meta_data( '_woo_wallet_partial_payment_review_noted', $state );
@@ -2537,7 +2537,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			}
 			$order->update_meta_data( '_woo_wallet_partial_payment_review_noted', $state );
 			$order->save_meta_data();
-			$order->add_order_note( $short ? $this->get_partial_payment_hold_note( $state ) : __( 'The wallet amount on this order has not been taken from the wallet. Check it before you accept the payment.', 'woo-wallet' ) );
+			WOO_Wallet_Helper::add_wallet_order_note( $order, $short ? $this->get_partial_payment_hold_note( $state ) : __( 'The wallet amount on this order has not been taken from the wallet. Check it before you accept the payment.', 'woo-wallet' ) );
 		}
 
 		/**
@@ -2581,7 +2581,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			if ( $fresh->get_meta( '_woo_wallet_partial_payment_review_noted' ) !== $state ) {
 				$fresh->update_meta_data( '_woo_wallet_partial_payment_review_noted', $state );
 				$fresh->save_meta_data();
-				$fresh->add_order_note( $this->get_partial_payment_hold_note( $state ) );
+				WOO_Wallet_Helper::add_wallet_order_note( $fresh, $this->get_partial_payment_hold_note( $state ) );
 			}
 			return 'on-hold';
 		}
@@ -2824,7 +2824,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				 */
 				do_action( 'woo_wallet_partial_payment_refunded', $locked_order->get_id(), $credit_id, (float) $debit->original_amount );
 
-				$locked_order->add_order_note(
+				WOO_Wallet_Helper::add_wallet_order_note( $locked_order,
 					sprintf(
 						/* translators: 1: previous wallet amount, 2: new wallet amount */
 						__( 'Wallet amount on this order changed from %1$s to %2$s. The earlier wallet payment was returned to the wallet.', 'woo-wallet' ),
@@ -3177,7 +3177,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			if ( $this->partial_payment_marker_is_foreign( $order ) ) {
 				return; // Known copy of another order's marker: nothing was paid here, nothing to review.
 			}
-			$order->add_order_note( __( 'The wallet payment on this order could not be matched to a wallet debit, so nothing was returned to the wallet. Review it manually.', 'woo-wallet' ) );
+			WOO_Wallet_Helper::add_wallet_order_note( $order, __( 'The wallet payment on this order could not be matched to a wallet debit, so nothing was returned to the wallet. Review it manually.', 'woo-wallet' ) );
 		}
 
 		/**
@@ -3283,8 +3283,6 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 * @since 1.6.4
 		 */
 		public function process_partial_payment_refund( $order_id, $refund_id ) {
-			global $wpdb;
-
 			if ( 'on' !== woo_wallet()->settings_api->get_option( 'partial_payment_refund_on_partial_refund', '_wallet_settings_general', 'on' ) ) {
 				return;
 			}
@@ -3310,10 +3308,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				return;
 			}
 
-			$lock_name    = 'woo_wallet_refund_partial_' . absint( $order_id );
-			$lock_timeout = (int) apply_filters( 'woo_wallet_db_lock_timeout', 5, $order_id );
-			$got_lock     = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $lock_name, $lock_timeout ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
-			if ( '1' !== (string) $got_lock ) {
+			if ( ! WOO_Wallet_Helper::lock_partial_payment( $order_id ) ) {
+				$this->note_partial_payment_busy( $order_id, $refund_id );
 				return;
 			}
 
@@ -3370,7 +3366,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				$reversal = $this->prepare_partial_payment_reversal( $locked_order, $refund_now, $via_wallet, $is_final );
 				if ( ! $this->accepts_currency( $reversal['currency'] ) ) {
 					// Pre-1.6.4 order (no base meta) in a currency we cannot price: do not claim.
-					$locked_order->add_order_note( self::unpriceable_currency_message( $reversal['currency'] ) );
+					WOO_Wallet_Helper::add_wallet_order_note( $locked_order, self::unpriceable_currency_message( $reversal['currency'] ) );
 					return;
 				}
 
@@ -3403,17 +3399,45 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 
 				if ( $transaction_id ) {
 					/* translators: wallet amount */
-					$locked_order->add_order_note( sprintf( __( '%s of the wallet payment refunded to the customer wallet (partial refund).', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $refund_now, $locked_order, $this->get_partial_payment_paid_currency( $locked_order ) ) ) );
+					WOO_Wallet_Helper::add_wallet_order_note( $locked_order, sprintf( __( '%s of the wallet payment refunded to the customer wallet (partial refund).', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $refund_now, $locked_order, $this->get_partial_payment_paid_currency( $locked_order ) ) ) );
 					WOO_Wallet_Helper::save_order_money_state( $locked_order );
 					do_action( 'woo_wallet_partial_payment_refunded', $order_id, $transaction_id, $refund_now );
 				} else {
-					$locked_order->add_order_note( __( 'Wallet partial refund was claimed but the credit failed. Manual review required.', 'woo-wallet' ) );
+					WOO_Wallet_Helper::add_wallet_order_note( $locked_order, __( 'Wallet partial refund was claimed but the credit failed. Manual review required.', 'woo-wallet' ) );
 					WOO_Wallet_Helper::save_order_money_state( $locked_order );
 				}
 			} finally {
-				$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+				WOO_Wallet_Helper::unlock_partial_payment( $order_id );
 			}
 		}
+		/**
+		 * Tell staff a refund or cancel found the wallet payment locked by another request.
+		 *
+		 * Never "credit by hand": that request, or a later cancel or refund, may still return the
+		 * same money. The Refund button cannot return it twice.
+		 *
+		 * @since 1.7.7
+		 * @param int $order_id  Order id.
+		 * @param int $refund_id Refund id, 0 for a cancel.
+		 * @return void
+		 */
+		private function note_partial_payment_busy( $order_id, $refund_id = 0 ): void {
+			$order = WOO_Wallet_Helper::get_order_for_update( $order_id ); // The other request may have returned it.
+			if ( ! $order || ! $order->get_meta( '_partial_pay_through_wallet_compleate' ) || $order->get_meta( '_woo_wallet_partial_payment_refunded' ) ) {
+				return;
+			}
+			if ( $refund_id && in_array( (string) $refund_id, array_map( 'strval', (array) $order->get_meta( '_woo_wallet_partial_refund_ids' ) ), true ) ) {
+				return;
+			}
+			WOO_Wallet_Helper::add_wallet_order_note(
+				$order,
+				$refund_id
+					/* translators: %d: refund id */
+					? sprintf( __( 'The wallet share of refund #%d was not returned, because the wallet payment was busy. To return all that is left of the wallet payment, use the Refund button next to it. A later cancel, or a refund of the rest of the order, also returns it. Do not credit it by hand.', 'woo-wallet' ), $refund_id )
+					: __( 'The wallet payment was busy when this order was cancelled. If no later note says it was returned, use the Refund button next to the wallet payment. Do not credit it by hand.', 'woo-wallet' )
+			);
+		}
+
 		/**
 		 * Process cancelled order.
 		 *
@@ -3460,16 +3484,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			// Checked only on the fresh read inside both locks: checkout clears the marker
 			// while it reconciles, so a marker read before the lock can miss the new debit.
 			{
-				$debit_lock = 'woo_wallet_debit_partial_' . absint( $order_id );
-				$got_debit  = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $debit_lock, (int) apply_filters( 'woo_wallet_db_lock_timeout', 5, $order_id ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
-				$lock_name    = 'woo_wallet_refund_partial_' . absint( $order_id );
-				$lock_timeout = (int) apply_filters( 'woo_wallet_db_lock_timeout', 5, $order_id );
-				$got_lock     = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $lock_name, $lock_timeout ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
-
-				if ( '1' !== (string) $got_lock || '1' !== (string) $got_debit ) {
-					// A lock timed out: refund nothing now (as before on a timeout); free the other.
-					$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
-					$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $debit_lock ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+				if ( ! WOO_Wallet_Helper::lock_partial_payment( $order_id ) ) {
+					$this->note_partial_payment_busy( $order_id );
 				} else {
 					try {
 						$locked_order = WOO_Wallet_Helper::get_order_for_update( $order_id );
@@ -3483,7 +3499,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 							$reversal         = $refund_gross > 0 ? $this->prepare_partial_payment_reversal( $locked_order, $refund_gross, $owed['paid'], true ) : null;
 							if ( $reversal && ! $this->accepts_currency( $reversal['currency'] ) ) {
 								// Pre-1.6.4 order in a currency we cannot price: leave it unclaimed.
-								$locked_order->add_order_note( self::unpriceable_currency_message( $reversal['currency'] ) );
+								WOO_Wallet_Helper::add_wallet_order_note( $locked_order, self::unpriceable_currency_message( $reversal['currency'] ) );
 								return;
 							}
 
@@ -3520,17 +3536,16 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 								);
 								if ( $transaction_id ) {
 									/* translators: wallet amount */
-									$locked_order->add_order_note( sprintf( __( 'Wallet amount %s has been credited to customer upon cancellation', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $refund_gross, $locked_order, $owed['currency'] ) ) );
+									WOO_Wallet_Helper::add_wallet_order_note( $locked_order, sprintf( __( 'Wallet amount %s has been credited to customer upon cancellation', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $refund_gross, $locked_order, $owed['currency'] ) ) );
 								} else {
-									$locked_order->add_order_note( __( 'Wallet cancellation refund was claimed but the credit failed. Manual review required.', 'woo-wallet' ) );
+									WOO_Wallet_Helper::add_wallet_order_note( $locked_order, __( 'Wallet cancellation refund was claimed but the credit failed. Manual review required.', 'woo-wallet' ) );
 								}
 								WOO_Wallet_Helper::save_order_money_state( $locked_order ); // Must not throw: the cashback still has to be taken back.
 							}
 							$order = $locked_order;
 						}
 					} finally {
-						$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
-						$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $debit_lock ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+						WOO_Wallet_Helper::unlock_partial_payment( $order_id );
 					}
 				}
 			}
@@ -3750,7 +3765,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					remove_filter( 'woo_wallet_disallow_negative_transaction', $allow_negative_cb, PHP_INT_MAX );
 
 					if ( $debit_result ) {
-						$order->add_order_note(
+						WOO_Wallet_Helper::add_wallet_order_note( $order,
 							'cancelled' === $reason
 								/* translators: 1: formatted amount */
 								? sprintf( __( 'Cashback %s fully reversed upon cancellation (wallet driven negative by setting).', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $clawback_amount, $order ) )
@@ -3761,12 +3776,12 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				} elseif ( 'full_or_skip' === $strategy ) {
 					if ( $balance_ledger >= $claw_ledger ) { // Both in the ledger unit.
 						if ( $debit_and_track( $clawback_amount ) ) {
-							$order->add_order_note( $reversed_note( $clawback_amount ) );
+							WOO_Wallet_Helper::add_wallet_order_note( $order, $reversed_note( $clawback_amount ) );
 							$moved = true;
 						}
 					} else {
 						/* translators: 1: formatted cashback total, 2: formatted available balance */
-						$order->add_order_note( sprintf( __( 'Cashback reversal skipped: cashback total is %1$s but customer balance is only %2$s (full_or_skip policy). No ledger row written.', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $clawback_amount, $order ), wc_price( max( 0, $balance ), woo_wallet_wc_price_args( $customer_id, array( 'currency' => $ledger_currency ) ) ) ) ); // The balance in the ledger currency.
+						WOO_Wallet_Helper::add_wallet_order_note( $order, sprintf( __( 'Cashback reversal skipped: cashback total is %1$s but customer balance is only %2$s (full_or_skip policy). No ledger row written.', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $clawback_amount, $order ), wc_price( max( 0, $balance ), woo_wallet_wc_price_args( $customer_id, array( 'currency' => $ledger_currency ) ) ) ) ); // The balance in the ledger currency.
 					}
 				} else {
 					// 'partial' (default): debit whatever is available. Balance-limited: debit the
@@ -3792,9 +3807,9 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 						WOO_Wallet_Helper::update_order_meta_data( $order, '_cashback_unreversed_amount', $unreversed, false );
 						WOO_Wallet_Helper::save_order_money_state( $order );
 						/* translators: 1: formatted debit amount, 2: formatted unreversed amount */
-						$order->add_order_note( sprintf( __( 'Cashback partially reversed: %1$s debited from wallet. %2$s could not be recovered because the customer had already spent the cashback.', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $moved ? $debit_amount : 0, $order ), WOO_Wallet_Helper::order_note_price( $unreversed, $order ) ) );
+						WOO_Wallet_Helper::add_wallet_order_note( $order, sprintf( __( 'Cashback partially reversed: %1$s debited from wallet. %2$s could not be recovered because the customer had already spent the cashback.', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $moved ? $debit_amount : 0, $order ), WOO_Wallet_Helper::order_note_price( $unreversed, $order ) ) );
 					} elseif ( $moved ) {
-						$order->add_order_note( $reversed_note( $clawback_amount ) );
+						WOO_Wallet_Helper::add_wallet_order_note( $order, $reversed_note( $clawback_amount ) );
 					}
 				}
 				if ( $refused ) {
@@ -3841,7 +3856,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 */
 		private function add_clawback_not_completed_note( $order, $amount ) {
 			/* translators: %s: amount not taken back */
-			$order->add_order_note( sprintf( __( 'Cashback reversal of %s did not complete: the wallet was busy or refused the debit. Nothing was taken back; please reverse it manually.', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $amount, $order ) ) );
+			WOO_Wallet_Helper::add_wallet_order_note( $order, sprintf( __( 'Cashback reversal of %s did not complete: the wallet was busy or refused the debit. Nothing was taken back; please reverse it manually.', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $amount, $order ) ) );
 		}
 
 		/**

@@ -416,7 +416,7 @@ class Test_Throwing_Order_Save extends WP_UnitTestCase {
 	 * @param float  $after  Balance once the claim can be stored.
 	 */
 	public function test_no_money_moves_without_its_claim( $claim, $path, $before, $after ) {
-		if ( 'topup' === $path ) {
+		if ( 0 === strpos( $path, 'topup' ) ) {
 			$id    = $this->order( 'INR', 4150.0, 'bacs' );
 			$order = wc_get_order( $id );
 			$item  = new WC_Order_Item_Product();
@@ -429,6 +429,13 @@ class Test_Throwing_Order_Save extends WP_UnitTestCase {
 			$attempt = function () use ( $id ) {
 				woo_wallet()->wallet->reverse_topup_on_status( $id );
 			};
+			if ( 'topup-refund' === $path ) {
+				remove_action( 'woocommerce_order_refunded', array( woo_wallet()->wallet, 'reverse_topup_on_refund' ) );
+				$refund  = wc_create_refund( array( 'order_id' => $id, 'amount' => 2075.0 ) );
+				$attempt = function () use ( $id, $refund ) {
+					woo_wallet()->wallet->reverse_topup_on_refund( $id, $refund->get_id() );
+				};
+			}
 		} else {
 			$id = $this->order( 'INR', 8300.0, 'bacs', 4150.0 );
 			woo_wallet()->wallet->woocommerce_order_processed( wc_get_order( $id ) );
@@ -533,7 +540,133 @@ class Test_Throwing_Order_Save extends WP_UnitTestCase {
 			'cancel'          => array( '_woo_wallet_partial_payment_refunded', 'cancel', 150.0, 200.0 ),
 			'refund'          => array( '_woo_wallet_partial_refund_ids', 'refund', 150.0, 175.0 ),
 			'refund, base counter' => array( '_woo_wallet_partial_refunded_base_total', 'refund', 150.0, 175.0 ),
+			'top-up, refund list' => array( '_wc_wallet_topup_reversed_refunds', 'topup-refund', 250.0, 225.0 ),
 			'top-up reversal' => array( '_wc_wallet_topup_reversed_amount', 'topup', 250.0, 200.0 ),
 		);
+	}
+
+	/**
+	 * Order debited 50 USD, with 50 USD cashback credited: ledger 200.
+	 *
+	 * @param string $currency Order currency.
+	 * @param float  $amount   Amount worth 50 USD.
+	 * @return int Order id.
+	 */
+	private function debited_order_with_cashback( $currency, $amount ) {
+		update_option( '_wallet_settings_credit', array( 'is_enable_cashback_reward_program' => 'on' ) );
+		$id  = $this->order( $currency, 2 * $amount, 'bacs', $amount );
+		$fix = function () use ( $amount ) {
+			return $amount;
+		};
+		add_filter( 'woo_wallet_form_order_cashback_amount', $fix );
+		woo_wallet()->cashback->calculate_cashback( false, $id );
+		woo_wallet()->wallet->woocommerce_order_processed( wc_get_order( $id ) );
+		woo_wallet()->wallet->wallet_cashback( $id );
+		remove_filter( 'woo_wallet_form_order_cashback_amount', $fix );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.01, 'Debit and cashback.' );
+		wp_cache_flush();
+		return $id;
+	}
+
+	/**
+	 * A plugin throws on every order note: cancel still returns the payment, takes the cashback
+	 * back and clears its markers.
+	 *
+	 * @dataProvider cases
+	 *
+	 * @param string $class    Thrown class.
+	 * @param string $currency Order currency.
+	 * @param string $active   Active currency.
+	 * @param float  $amount   Amount worth 50 USD.
+	 */
+	public function test_throwing_note_does_not_skip_the_clawback( $class, $currency, $active, $amount ) {
+		self::$active = $active;
+		$id           = $this->debited_order_with_cashback( $currency, $amount );
+		$notes        = 0;
+		$boom         = function () use ( $class, &$notes ) {
+			++$notes;
+			throw new $class( 'note failed' );
+		};
+		add_filter( 'woocommerce_new_order_note_data', $boom );
+		foreach ( array( 1, 2 ) as $i ) {
+			try {
+				woo_wallet()->wallet->process_cancelled_order( $id );
+			} catch ( Throwable $e ) {
+				$this->assertSame( 'note failed', $e->getMessage() );
+			}
+			wp_cache_flush();
+			if ( 1 === $i ) {
+				$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.01, 'Payment returned and cashback taken back, first time.' );
+			}
+		}
+		remove_filter( 'woocommerce_new_order_note_data', $boom );
+		$this->assertGreaterThan( 1, $notes );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.01 );
+		$this->assertEmpty( wc_get_order( $id )->get_meta( '_general_cashback_transaction_id' ) );
+	}
+
+	/**
+	 * The cancel claim cannot be stored: the payment stays, the cashback is taken back all the same.
+	 */
+	public function test_refused_cancel_claim_still_claws_cashback_back() {
+		$id     = $this->debited_order_with_cashback( 'INR', 4150.0 );
+		$refuse = function ( $q ) {
+			return preg_match( '/^\s*(INSERT|UPDATE)/i', $q ) && false !== strpos( $q, '_woo_wallet_partial_payment_refunded' ) ? '' : $q;
+		};
+		add_filter( 'query', $refuse );
+		woo_wallet()->wallet->process_cancelled_order( $id );
+		remove_filter( 'query', $refuse );
+		$this->assertEqualsWithDelta( 150.0, $this->raw(), 0.01 );
+		wp_cache_flush();
+		woo_wallet()->wallet->process_cancelled_order( $id );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.01 );
+	}
+
+	/**
+	 * A checkout still holds the debit lock (base amount maybe not stored yet): a WooCommerce
+	 * refund returns nothing and says so; free again, it returns the exact share.
+	 *
+	 * @dataProvider cases
+	 *
+	 * @param string $class    Unused.
+	 * @param string $currency Order currency.
+	 * @param string $active   Active currency.
+	 * @param float  $amount   Amount worth 50 USD.
+	 */
+	public function test_refund_waits_for_the_debit( $class, $currency, $active, $amount ) {
+		self::$active = $active;
+		$id           = $this->order( $currency, 2 * $amount, 'bacs', $amount );
+		woo_wallet()->wallet->woocommerce_order_processed( wc_get_order( $id ) );
+		add_filter( 'woo_wallet_partial_payment_refund_amount', '__return_zero' );
+		$refund = wc_create_refund( array( 'order_id' => $id, 'amount' => $amount ) );
+		remove_filter( 'woo_wallet_partial_payment_refund_amount', '__return_zero' );
+		$notes = count( wc_get_order_notes( array( 'order_id' => $id ) ) );
+		$other = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		$this->assertSame( '1', (string) $other->get_var( $other->prepare( 'SELECT GET_LOCK(%s, 0)', 'woo_wallet_debit_partial_' . $id ) ) );
+		add_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+		woo_wallet()->wallet->process_partial_payment_refund( $id, $refund->get_id() );
+		woo_wallet()->wallet->process_cancelled_order( $id );
+		remove_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+		$other->close();
+		$this->assertEqualsWithDelta( 150.0, $this->raw(), 0.001 );
+		$this->assertCount( $notes + 2, wc_get_order_notes( array( 'order_id' => $id ) ), 'Staff are told.' );
+		woo_wallet()->wallet->process_partial_payment_refund( $id, $refund->get_id() );
+		$this->assertEqualsWithDelta( 175.0, $this->raw(), 0.001 );
+		// Busy again, for a refund already returned, then for an order already returned: no note.
+		$notes = count( wc_get_order_notes( array( 'order_id' => $id ) ) );
+		$other = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		$other->get_var( $other->prepare( 'SELECT GET_LOCK(%s, 0)', 'woo_wallet_debit_partial_' . $id ) );
+		add_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+		woo_wallet()->wallet->process_partial_payment_refund( $id, $refund->get_id() );
+		$order = wc_get_order( $id );
+		$order->update_meta_data( '_woo_wallet_partial_payment_refunded', true );
+		$order->save();
+		woo_wallet()->wallet->process_cancelled_order( $id );
+		remove_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+		$other->close();
+		$this->assertCount( $notes, wc_get_order_notes( array( 'order_id' => $id ) ) );
+		foreach ( array( 'debit', 'refund' ) as $lock ) {
+			$this->assertSame( '1', (string) $GLOBALS['wpdb']->get_var( $GLOBALS['wpdb']->prepare( 'SELECT IS_FREE_LOCK(%s)', "woo_wallet_{$lock}_partial_{$id}" ) ), $lock ); // phpcs:ignore WordPress.DB
+		}
 	}
 }

@@ -267,11 +267,69 @@ class WOO_Wallet_Helper {
 				}
 			}
 			self::save_order_money_state( $order );
-			$order->add_order_note( __( 'The wallet was not changed, because this could not be recorded on the order. Check the WooCommerce log, then adjust the wallet by hand if needed.', 'woo-wallet' ) );
+			self::add_wallet_order_note( $order, __( 'The wallet was not changed, because this could not be recorded on the order. Check the WooCommerce log, then adjust the wallet by hand if needed.', 'woo-wallet' ) );
 		} catch ( Throwable $e ) {
 			wc_get_logger()->error( sprintf( 'Order #%d: refused wallet claim not undone or noted: %s', $order->get_id(), $e->getMessage() ), array( 'source' => 'woo-wallet' ) );
 		}
 		return false;
+	}
+
+	/**
+	 * Add an order note about wallet money. Never throws: another plugin's note hook must not
+	 * skip what follows, such as taking cashback back after a cancel.
+	 *
+	 * @since 1.7.7
+	 * @param WC_Order $order Order.
+	 * @param string   $note  Note.
+	 * @return void
+	 */
+	public static function add_wallet_order_note( $order, $note ): void {
+		try {
+			$order->add_order_note( $note );
+		} catch ( Throwable $e ) {
+			wc_get_logger()->error( sprintf( 'Order #%d: wallet note not added (%s): %s', $order->get_id(), $e->getMessage(), $note ), array( 'source' => 'woo-wallet' ) );
+		}
+	}
+
+	/**
+	 * Lock an order's partial payment before its money goes back.
+	 *
+	 * The debit lock too: checkout stores the debit id and its base amount one after the other
+	 * under it. Always debit, then refund, as checkout takes them.
+	 *
+	 * @since 1.7.7
+	 * @param int $order_id Order id.
+	 * @return bool False when busy; no lock is held then.
+	 */
+	public static function lock_partial_payment( $order_id ): bool {
+		global $wpdb;
+		$timeout = (int) apply_filters( 'woo_wallet_db_lock_timeout', 5, $order_id );
+		$held    = array();
+		foreach ( array( 'woo_wallet_debit_partial_', 'woo_wallet_refund_partial_' ) as $prefix ) {
+			$name = $prefix . absint( $order_id );
+			if ( '1' !== (string) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $name, $timeout ) ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+				foreach ( $held as $lock ) {
+					$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+				}
+				return false;
+			}
+			$held[] = $name;
+		}
+		return true;
+	}
+
+	/**
+	 * Release the locks of lock_partial_payment().
+	 *
+	 * @since 1.7.7
+	 * @param int $order_id Order id.
+	 * @return void
+	 */
+	public static function unlock_partial_payment( $order_id ): void {
+		global $wpdb;
+		foreach ( array( 'woo_wallet_refund_partial_', 'woo_wallet_debit_partial_' ) as $prefix ) {
+			$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $prefix . absint( $order_id ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+		}
 	}
 
 	/**

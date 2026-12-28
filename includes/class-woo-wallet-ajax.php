@@ -224,13 +224,11 @@ if ( ! class_exists( 'Woo_Wallet_Ajax' ) ) {
 		/**
 		 * Wallet partial payment refund.
 		 *
-		 * Shares the per-order `woo_wallet_refund_partial_<id>` lock with
+		 * Shares the per-order partial payment locks with checkout and the
 		 * cancel / WC refund handlers and claims the refunded marker before
 		 * crediting so double-clicks cannot return the wallet debit twice.
 		 */
 		public function woo_wallet_refund_partial_payment() {
-			global $wpdb;
-
 			check_ajax_referer( 'order-item', 'security' );
 			// Money-moving: manage_woocommerce, not edit_shop_orders (Dokan vendors hold that for every order).
 			if ( ! current_user_can( 'manage_woocommerce' ) ) {
@@ -242,10 +240,7 @@ if ( ! class_exists( 'Woo_Wallet_Ajax' ) ) {
 				wp_send_json( $response );
 			}
 
-			$lock_name    = 'woo_wallet_refund_partial_' . $order_id;
-			$lock_timeout = (int) apply_filters( 'woo_wallet_db_lock_timeout', 5, $order_id );
-			$got_lock     = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $lock_name, $lock_timeout ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
-			if ( '1' !== (string) $got_lock ) {
+			if ( ! WOO_Wallet_Helper::lock_partial_payment( $order_id ) ) {
 				wp_send_json( $response );
 			}
 
@@ -271,7 +266,7 @@ if ( ! class_exists( 'Woo_Wallet_Ajax' ) ) {
 				$reversal = woo_wallet()->wallet->prepare_partial_payment_reversal( $order, $refund_gross, $owed['paid'], true );
 				if ( ! woo_wallet()->wallet->accepts_currency( $reversal['currency'] ) ) {
 					// Pre-1.6.4 order (no base meta) in a currency we cannot price: do not claim.
-					$order->add_order_note( Woo_Wallet_Wallet::unpriceable_currency_message( $reversal['currency'] ) );
+					WOO_Wallet_Helper::add_wallet_order_note( $order, Woo_Wallet_Wallet::unpriceable_currency_message( $reversal['currency'] ) );
 					wp_send_json( $response );
 				}
 
@@ -296,16 +291,16 @@ if ( ! class_exists( 'Woo_Wallet_Ajax' ) ) {
 				if ( $transaction_id ) {
 					$response['success'] = true;
 					/* translators: wallet amount */
-					$order->add_order_note( sprintf( __( '%s refunded to customer wallet', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $refund_gross, $order, $owed['currency'] ) ) );
+					WOO_Wallet_Helper::add_wallet_order_note( $order, sprintf( __( '%s refunded to customer wallet', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $refund_gross, $order, $owed['currency'] ) ) );
 					WOO_Wallet_Helper::update_order_meta_data( $order, '_partial_payment_refund_id', $transaction_id, false );
 					WOO_Wallet_Helper::save_order_money_state( $order );
 					do_action( 'woo_wallet_partial_order_refunded', $order_id, $transaction_id );
 				} else {
-					$order->add_order_note( __( 'Wallet partial refund was claimed but the credit failed. Manual review required.', 'woo-wallet' ) );
-					$order->save();
+					WOO_Wallet_Helper::add_wallet_order_note( $order, __( 'Wallet partial refund was claimed but the credit failed. Manual review required.', 'woo-wallet' ) );
+					WOO_Wallet_Helper::save_order_money_state( $order );
 				}
 			} finally {
-				$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+				WOO_Wallet_Helper::unlock_partial_payment( $order_id );
 			}
 			wp_send_json( $response );
 		}
@@ -410,7 +405,7 @@ if ( ! class_exists( 'Woo_Wallet_Ajax' ) ) {
 						// Credited, then something later in WooCommerce failed and it removed the
 						// refund. Say so on the order rather than leave a silent credit.
 						/* translators: 1: wallet transaction id, 2: error */
-						$order->add_order_note( sprintf( __( 'Wallet credited (transaction #%1$d) but WooCommerce could not save the refund: %2$s. Review before refunding again.', 'woo-wallet' ), $transaction_id, $refund->get_error_message() ) );
+						WOO_Wallet_Helper::add_wallet_order_note( $order, sprintf( __( 'Wallet credited (transaction #%1$d) but WooCommerce could not save the refund: %2$s. Review before refunding again.', 'woo-wallet' ), $transaction_id, $refund->get_error_message() ) );
 					}
 					throw new Exception( $refund->get_error_message() );
 				}

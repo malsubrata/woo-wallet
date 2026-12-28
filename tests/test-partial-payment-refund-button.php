@@ -82,6 +82,69 @@ class Test_Partial_Payment_Refund_Button extends WP_Ajax_UnitTestCase {
 	}
 
 	/**
+	 * Click the button on an order.
+	 *
+	 * @param int $id Order id.
+	 * @return array|null
+	 */
+	private function click( $id ) {
+		$_POST['order_id'] = $id;
+		$_POST['security'] = wp_create_nonce( 'order-item' );
+		$this->_last_response = '';
+		wp_cache_flush();
+		return $this->dispatch();
+	}
+
+	/**
+	 * Checkout still holds the debit lock: nothing is returned; free again, it is, once.
+	 */
+	public function test_waits_for_the_debit() {
+		$id    = $this->make_debited_order()->get_id();
+		$other = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		$this->assertSame( '1', (string) $other->get_var( $other->prepare( 'SELECT GET_LOCK(%s, 0)', 'woo_wallet_debit_partial_' . $id ) ) );
+		add_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+		$this->assertFalse( $this->click( $id )['success'] );
+		remove_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+		$other->close();
+		$this->assertEquals( 100.0, $this->balance() );
+		$this->assertTrue( $this->click( $id )['success'] );
+		$this->click( $id );
+		$this->assertEquals( 200.0, $this->balance() );
+	}
+
+	/**
+	 * The claim cannot be stored: nothing is returned until it can.
+	 */
+	public function test_no_refund_without_its_claim() {
+		$id     = $this->make_debited_order()->get_id();
+		$refuse = function ( $q ) {
+			return preg_match( '/^\s*(INSERT|UPDATE)/i', $q ) && false !== strpos( $q, '_woo_wallet_partial_payment_refunded' ) ? '' : $q;
+		};
+		add_filter( 'query', $refuse );
+		$this->assertFalse( $this->click( $id )['success'] );
+		remove_filter( 'query', $refuse );
+		$this->assertEquals( 100.0, $this->balance() );
+		$this->assertTrue( $this->click( $id )['success'] );
+		$this->assertEquals( 200.0, $this->balance() );
+	}
+
+	/**
+	 * A throwing note hook: returned once, success reported, refund id stored.
+	 */
+	public function test_throwing_note() {
+		$id   = $this->make_debited_order()->get_id();
+		$boom = function () {
+			throw new Error( 'note failed' );
+		};
+		add_filter( 'woocommerce_new_order_note_data', $boom );
+		$this->assertTrue( $this->click( $id )['success'] );
+		$this->click( $id );
+		remove_filter( 'woocommerce_new_order_note_data', $boom );
+		$this->assertEquals( 200.0, $this->balance() );
+		$this->assertNotEmpty( wc_get_order( $id )->get_meta( '_partial_payment_refund_id' ) );
+	}
+
+	/**
 	 * Clear request superglobals between tests.
 	 */
 	public function tearDown(): void {

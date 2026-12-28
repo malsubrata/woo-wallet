@@ -1411,7 +1411,7 @@ if ( ! class_exists( 'Woo_Wallet_Admin' ) ) {
 
 			if ( abs( $delta ) < 0.001 ) {
 				// No change — surface admin notice instead of writing a no-op row.
-				$order->add_order_note( __( 'Cashback recalculation: amount unchanged, no adjustment row written.', 'woo-wallet' ) );
+				WOO_Wallet_Helper::add_wallet_order_note( $order, __( 'Cashback recalculation: amount unchanged, no adjustment row written.', 'woo-wallet' ) );
 				return;
 			}
 
@@ -1419,7 +1419,7 @@ if ( ! class_exists( 'Woo_Wallet_Admin' ) ) {
 			$transaction_id = woo_wallet()->wallet->adjust_cashback( $order, $delta, 'manual_recalculate', $new_cashback );
 			if ( $transaction_id ) {
 				/* translators: 1: formatted amount (positive or negative) */
-				$order->add_order_note( sprintf( __( 'Cashback adjusted by %s via manual recalculation.', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $delta, $order ) ) );
+				WOO_Wallet_Helper::add_wallet_order_note( $order, sprintf( __( 'Cashback adjusted by %s via manual recalculation.', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $delta, $order ) ) );
 			}
 		}
 
