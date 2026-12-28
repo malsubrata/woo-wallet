@@ -214,6 +214,7 @@ class WOO_Wallet_Helper {
 	 * @return void
 	 */
 	public static function save_order_money_state( $order ): void {
+		self::bind_wallet_records( $order );
 		$steps = array(
 			function () use ( $order ) {
 				$order->save_meta_data();
@@ -249,6 +250,7 @@ class WOO_Wallet_Helper {
 	 * @return bool False: the claim was undone and staff told. The caller must move no money.
 	 */
 	public static function save_order_claim( $order ): bool {
+		self::bind_wallet_records( $order );
 		$before = self::get_order_for_update( $order->get_id() );
 		$wanted = self::get_claim_meta( $order );
 		self::save_order_money_state( $order );
@@ -424,8 +426,162 @@ class WOO_Wallet_Helper {
 		if ( is_callable( array( $order, 'read_meta_data' ) ) ) {
 			$order->read_meta_data( true );
 		}
+		self::drop_copied_wallet_records( $order );
 		return $order;
 	}
+
+	/**
+	 * Note on the order whose wallet records it holds, so a copy of its meta can be recognised.
+	 *
+	 * @since 1.7.7
+	 * @param WC_Order $order Order, saved by the caller.
+	 * @return void
+	 */
+	private static function bind_wallet_records( $order ): void {
+		// Orders only: a subscription hands the id of its first order on to the renewals.
+		if ( $order instanceof WC_Order && 'shop_order' === $order->get_type() && $order->get_id() && ! $order->get_meta( '_woo_wallet_records_order_id' ) ) {
+			$order->update_meta_data( '_woo_wallet_records_order_id', $order->get_id() );
+		}
+	}
+
+	/**
+	 * What an order records about wallet money, by kind. The "ids" keys hold transaction ids.
+	 */
+	const ORDER_WALLET_RECORDS = array(
+		'partial'  => array(
+			'ids'  => array( '_partial_pay_through_wallet_compleate' ),
+			'keys' => array( '_partial_payment_base_amount', '_partial_payment_base_currency', '_woo_wallet_partial_debit_deleted', '_woo_wallet_partial_debit_deleted_unpaid', '_woo_wallet_partial_payment_cancel_reversed', '_woo_wallet_partial_payment_debit_failed', '_woo_wallet_partial_payment_redebit_refused', '_woo_wallet_partial_payment_refunded', '_woo_wallet_partial_payment_refunded_unpaid', '_woo_wallet_partial_payment_review_noted', '_woo_wallet_partial_payment_review_released', '_woo_wallet_partial_refunded_base_total', '_woo_wallet_partial_refunded_total', '_woo_wallet_partial_refund_ids', '_woo_wallet_started_share' ),
+		),
+		'topup'    => array(
+			'ids'  => array( '_wallet_payment_transaction_id' ),
+			'keys' => array( '_wc_wallet_purchase_credited', '_wc_wallet_purchase_gateway_charge', '_wc_wallet_topup_awaiting_completion', '_wc_wallet_topup_paid_total', '_wc_wallet_topup_reversal_closed', '_wc_wallet_topup_reversal_no_credit_noted', '_wc_wallet_topup_reversal_shortfall', '_wc_wallet_topup_reversed_amount', '_wc_wallet_topup_reversed_refunds' ),
+		),
+		'cashback' => array(
+			'ids'  => array( '_general_cashback_transaction_id', '_coupon_cashback_transaction_id', '_cashback_adjustment_transaction_id' ),
+			'keys' => array( '_cashback_clawback_refunds', '_cashback_clawback_shortfall', '_cashback_clawed_back_amount', '_cashback_kept_after_cancel', '_cashback_unreversed_amount', '_woo_wallet_cashback_unpriceable_noted', '_wallet_cashback', '_wallet_cashback_currency' ),
+		),
+		'payment'  => array(
+			'ids'  => array(), // The transaction id of the order itself: see is_order_debited().
+			'keys' => array( '_woo_wallet_refunded_base_total', '_woo_wallet_refunded_order_total', '_woo_wallet_payment_debit_deleted' ),
+		),
+	);
+
+	/**
+	 * Remove wallet records copied from another order (order duplicators, subscription renewals).
+	 *
+	 * With them a copy skips its own wallet payment, credit or cashback, and cancelling it takes
+	 * back, or pays out, the money of the original (1.7.7).
+	 *
+	 * @since 1.7.7
+	 * @param WC_Order $order Order with fresh meta.
+	 * @return void
+	 */
+	private static function drop_copied_wallet_records( $order ): void {
+		if ( ! $order instanceof WC_Order || 'shop_order' !== $order->get_type() ) {
+			return;
+		}
+		$owner_id = absint( $order->get_meta( '_woo_wallet_records_order_id' ) );
+		if ( $owner_id === $order->get_id() ) {
+			return;
+		}
+		$copied = array();
+		$found  = false;
+		if ( $owner_id ) {
+			// The original is older. Gone, or a later order: this one was imported or moved, and
+			// the records are its own.
+			$found   = true;
+			$owner   = wc_get_order( $owner_id );
+			$created = $owner && absint( $owner->get_meta( '_woo_wallet_records_order_id' ) ) === $owner_id ? $owner->get_date_created( 'edit' ) : null;
+			if ( $created && $order->get_date_created( 'edit' ) && $created->getTimestamp() <= $order->get_date_created( 'edit' )->getTimestamp() ) {
+				$copied = array_keys( self::ORDER_WALLET_RECORDS );
+			}
+		} else {
+			// Last changed before 1.7.7. Kind by kind: a copy may have earned its own cashback since.
+			foreach ( self::ORDER_WALLET_RECORDS as $kind => $records ) {
+				$ids = array_filter( array_combine( $records['ids'], array_map( array( $order, 'get_meta' ), $records['ids'] ) ) );
+				if ( ! $ids ) {
+					continue;
+				}
+				$found = true;
+				foreach ( $ids as $key => $value ) {
+					if ( ! self::is_transaction_of_older_order( $order, $key, $value ) ) {
+						continue 2;
+					}
+				}
+				$copied[] = $kind;
+			}
+		}
+		if ( ! $found ) {
+			return;
+		}
+		foreach ( $copied as $kind ) {
+			foreach ( array_merge( ...array_values( self::ORDER_WALLET_RECORDS[ $kind ] ) ) as $key ) {
+				$order->delete_meta_data( $key );
+			}
+		}
+		if ( in_array( 'cashback', $copied, true ) && ! $order->get_coupons() && ! array_filter(
+			$order->get_fees(),
+			function ( $fee ) {
+				return $fee->get_meta( '_wc_wallet_cashback_fee' );
+			}
+		) ) {
+			// Neither the coupon nor its charge was copied: the amount stored for it is not due.
+			$order->delete_meta_data( '_coupon_cashback_amount' );
+			$order->delete_meta_data( '_coupon_cashback_with_tax' );
+		}
+		$order->update_meta_data( '_woo_wallet_records_order_id', $order->get_id() );
+		if ( $copied ) {
+			self::save_order_money_state( $order );
+			return;
+		}
+		try {
+			$order->save_meta_data();
+		} catch ( Throwable $e ) {
+			wc_get_logger()->error( sprintf( 'Order #%d: %s', $order->get_id(), $e->getMessage() ), array( 'source' => 'woo-wallet' ) );
+		}
+	}
+
+	/**
+	 * Was the order made after the transaction? Then the transaction is of the order it was copied
+	 * from: an order is always older than its own. In the same second: not known, so false.
+	 *
+	 * @since 1.7.7
+	 * @param WC_Order    $order Order.
+	 * @param object|null $row   Ledger row.
+	 * @return bool
+	 */
+	public static function is_order_newer_than_transaction( $order, $row ): bool {
+		$created = $order->get_date_created( 'edit' );
+		// The row has the site's local time.
+		return $row && $created && $created->getTimestamp() > strtotime( get_gmt_from_date( $row->date ) . ' UTC' );
+	}
+
+	/**
+	 * Whether a transaction id held by an order was copied from an older order.
+	 *
+	 * The same id on two orders is no proof: the first versions stored "1" for every part-paid
+	 * order, and ids start again after the wallet tables were emptied.
+	 *
+	 * @since 1.7.7
+	 * @param WC_Order $order Order.
+	 * @param string   $key   Meta key.
+	 * @param mixed    $value Transaction id, or a list of them.
+	 * @return bool
+	 */
+	private static function is_transaction_of_older_order( $order, string $key, $value ): bool {
+		global $wpdb;
+		$ids = array_filter( array_map( 'absint', (array) $value ) );
+		// The latest one: a copy that added its own to a copied list keeps the list.
+		if ( ! $ids || max( $ids ) <= 1 || ! self::is_order_newer_than_transaction( $order, get_wallet_transaction( max( $ids ) ) ) ) {
+			return false;
+		}
+		$hpos  = \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled();
+		$table = $hpos ? $wpdb->prefix . 'wc_orders_meta' : $wpdb->postmeta;
+		$id    = $hpos ? 'order_id' : 'post_id';
+		$first = $wpdb->get_var( $wpdb->prepare( "SELECT MIN({$id}) FROM {$table} WHERE meta_key = %s AND meta_value = %s", $key, maybe_serialize( $value ) ) ); // phpcs:ignore WordPress.DB, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		return $first && (int) $first < $order->get_id();
+	}
+
 
 	/**
 	 * Hold a select field to the values it actually offers.

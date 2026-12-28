@@ -374,6 +374,40 @@ class Test_Cashback_Reopen extends WP_UnitTestCase {
 	}
 
 	/**
+	 * K6: a half refund took back half the cashback. After cancel and reopen only the other half
+	 * is due, every time; a later quarter refund takes a quarter of the whole (K5).
+	 *
+	 * @dataProvider currencies
+	 *
+	 * @param string $currency Order currency.
+	 * @param string $active   Active currency.
+	 * @param float  $ten      10 USD.
+	 */
+	public function test_reopen_after_a_refund_took_its_share( $currency, $active, $ten ) {
+		update_option( '_wallet_settings_credit', array( 'is_enable_cashback_reward_program' => 'on', 'cashback_clawback_on_refund' => 'on' ) );
+		self::$active  = $active;
+		$this->general = $ten;
+		$id            = $this->order( $currency );
+		$this->status( $id, 'processing' );
+		wc_create_refund( array( 'order_id' => $id, 'amount' => 500 ) );
+		$this->assertEqualsWithDelta( 5.0, $this->raw(), 0.001, 'Half refund.' );
+		foreach ( array( 1, 2 ) as $round ) {
+			$this->status( $id, 'cancelled' );
+			$this->assertEqualsWithDelta( 0.0, $this->raw(), 0.001, "Cancel $round" );
+			$this->status( $id, 'processing' );
+			$this->assertEqualsWithDelta( 5.0, $this->raw(), 0.001, "Reopen $round" );
+		}
+		wc_create_refund( array( 'order_id' => $id, 'amount' => 250 ) );
+		$this->assertEqualsWithDelta( 2.5, $this->raw(), 0.011, 'Quarter refund.' );
+		// Spends 1 of the 2.5 left: 7.5 taken by refunds + 1 spent, 1.5 due.
+		$this->spend( 1 );
+		$this->status( $id, 'cancelled' );
+		$this->assertEqualsWithDelta( 0.0, $this->raw(), 0.001 );
+		$this->status( $id, 'processing' );
+		$this->assertEqualsWithDelta( 1.5, $this->raw(), 0.011 );
+	}
+
+	/**
 	 * A copy of the order (duplicator, renewal) does not inherit what the original kept.
 	 */
 	public function test_copied_order_gets_its_full_cashback() {

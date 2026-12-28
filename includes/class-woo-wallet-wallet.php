@@ -380,6 +380,25 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		}
 
 		/**
+		 * Is the total of $order higher than what the wallet paid for it? Staff added an item to a
+		 * paid order: its debit still counts as the payment, so paying again takes nothing (1.7.7).
+		 *
+		 * @since 1.7.7
+		 * @param WC_Order $order Order.
+		 * @return bool
+		 */
+		private function is_wallet_payment_short( $order ): bool {
+			if ( ! $this->is_order_debited( $order ) ) {
+				return false;
+			}
+			$row = get_wallet_transaction( absint( $order->get_transaction_id( 'edit' ) ) );
+			// Amounts in one currency only. The column stops at 1e8.
+			return strtoupper( (string) $row->original_currency ) === strtoupper( (string) $order->get_currency( 'edit' ) )
+				&& (float) $row->original_amount < 99999999
+				&& (float) $order->get_total( 'edit' ) - (float) $row->original_amount > 1e-6;
+		}
+
+		/**
 		 * Was the debit that paid $order in full deleted by delete_transaction()? Its money is
 		 * back in the wallet. A purge ("Delete log") does not count: it keeps the money out.
 		 *
@@ -416,6 +435,9 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			$owner = absint( get_wallet_transaction_meta( $row->transaction_id, '_order_payment_order_id', 0 ) );
 			if ( $owner ? $owner !== $order->get_id() : (int) $row->user_id !== $this->get_order_payer_id( $order ) ) {
 				return false;
+			}
+			if ( ! $owner && WOO_Wallet_Helper::is_order_newer_than_transaction( $order, $row ) && $this->get_payment_order_id( $order, $row ) !== $order->get_id() ) {
+				return false; // Copy of an order paid before 1.7.6 (1.7.7).
 			}
 			// Refunded to the wallet in full, then reopened: the store holds nothing (1.7.7).
 			return ! $this->is_wallet_payment_returned( $order, $row );
@@ -1243,7 +1265,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 */
 		public function wallet_credit_purchase( $order_id ) {
 			global $wpdb;
-			$order          = wc_get_order( $order_id );
+			$order          = WOO_Wallet_Helper::get_order_for_update( $order_id ); // Without records copied from another order (1.7.7).
 			$wallet_product = get_wallet_rechargeable_product();
 			$charge_amount  = 0;
 			if ( ! $order || ! $wallet_product ) {
@@ -1394,7 +1416,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 */
 		private function reverse_topup( $order_id, $refund_id ) {
 			global $wpdb;
-			$order = wc_get_order( $order_id );
+			$order = WOO_Wallet_Helper::get_order_for_update( $order_id ); // Without records copied from another order (1.7.7).
 			if ( ! $order || ! is_wallet_rechargeable_order( $order ) || ! $order->get_meta( '_wc_wallet_purchase_credited' ) ) {
 				return;
 			}
@@ -1611,9 +1633,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		}
 
 		/**
-		 * Cashback the customer already spent when earlier cancels of this order took it back.
-		 *
-		 * It was never recovered, so a new credit after a reopen is only for the rest.
+		 * Cashback that a new credit after a reopen must leave out: what the customer had already
+		 * spent when a cancel took it back, and the share that refunds took back before the cancel.
 		 *
 		 * @since 1.7.7
 		 * @param WC_Order $order Order.
@@ -2650,6 +2671,16 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			$order_id = $order instanceof WC_Order ? $order->get_id() : absint( $order );
 			$fresh    = $order_id ? WOO_Wallet_Helper::get_order_for_update( $order_id ) : false;
 			$state    = $fresh ? $this->get_partial_payment_review_state( $fresh ) : '';
+			if ( '' === $state && $fresh && $this->is_wallet_payment_short( $fresh ) ) {
+				$short = 'total:' . $fresh->get_total( 'edit' ); // One note per total: gateways replay payment_complete().
+				if ( $fresh->get_meta( '_woo_wallet_partial_payment_review_noted' ) === $short ) {
+					return 'on-hold';
+				}
+				$fresh->update_meta_data( '_woo_wallet_partial_payment_review_noted', $short );
+				$fresh->save_meta_data();
+				WOO_Wallet_Helper::add_wallet_order_note( $fresh, __( 'This order was paid from the wallet before its total was raised, and nothing more was taken now. Held for review. Collect the difference before you accept the order.', 'woo-wallet' ) );
+				return 'on-hold';
+			}
 			if ( '' === $state ) {
 				return $status;
 			}
@@ -3955,7 +3986,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				// Adjustment ids go too: get_total_order_cashback_amount() counts them, and with
 				// the tracking reset a stale one would be clawed again on every re-cancel (1.7.6).
 				// What was spent stays known, in the ledger currency, or a reopen would credit it again (1.7.7).
-				$shortfall = (float) $order->get_meta( '_cashback_clawback_shortfall' );
+				// Same for what refunds took back before this cancel: that share is not due again.
+				$shortfall = (float) $order->get_meta( '_cashback_clawback_shortfall' ) + $clawed_back;
 				if ( $shortfall > 0 ) {
 					$kept = $convert( $this->get_kept_cashback( $order ), $order_currency, $ledger_currency );
 					$kept = implode( '|', array( $order->get_id(), $customer_id, $ledger_currency, wc_format_decimal( $kept + $shortfall, 6 ) ) );
@@ -4020,7 +4052,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				return;
 			}
 
-			$order = wc_get_order( $order_id );
+			$order = WOO_Wallet_Helper::get_order_for_update( $order_id ); // Without records copied from another order (1.7.7).
 			if ( ! $order ) {
 				return;
 			}
@@ -4046,7 +4078,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 
 			// Prorated clawback: clawback = total_cashback * ( refund / order_total ).
 			$proration = min( 1.0, $refund_amount / $order_total );
-			$clawback  = round( $total_cashback * $proration, 6 ); // Order currency: not the ledger's decimals; the debit quantizes in the ledger unit (1.7.5).
+			// A share of the whole cashback, also after a reopen credited only the rest (1.7.7); capped below.
+			$clawback  = round( ( $total_cashback + $this->get_kept_cashback( $order ) ) * $proration, 6 ); // Order currency: not the ledger's decimals; the debit quantizes in the ledger unit (1.7.5).
 
 			/**
 			 * Filter the cashback clawback amount on refund.
