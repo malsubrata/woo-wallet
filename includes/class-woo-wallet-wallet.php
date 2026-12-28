@@ -1144,7 +1144,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 * @param int  $transaction_id  Transaction id.
 		 * @param bool $include_deleted Also a deleted row ("Delete log" keeps the money out).
 		 * @return array{kind: string, order_id: int, refund_lock: string}|null kind is partial|full. Null for any other
-		 *               row, and for a partial payment from before 1.7.6 (no link to its order).
+		 *               row, and when the order of a payment from before 1.7.6 (no link) is not found.
 		 */
 		private function find_order_of_debit( int $transaction_id, bool $include_deleted = false ): ?array {
 			$row = get_wallet_transaction( $transaction_id );
@@ -1161,11 +1161,20 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					);
 				}
 			}
-			// Full payments from before 1.7.6 have no link: the order carries the debit's id.
+			// Payments from before 1.7.6 have no link: the order carries the debit's id.
 			// 'other' is what rows from before the category column (1.6.3) may still hold.
-			if ( ! in_array( $row->category, array( 'purchase', 'other' ), true ) ) {
+			if ( ! in_array( $row->category, array( 'purchase', 'partial_payment', 'other' ), true ) ) {
 				return null;
 			}
+			$partial_id = $this->find_order_of_unlinked_partial_debit( $row );
+			if ( $partial_id ) {
+				return array(
+					'kind'        => 'partial',
+					'order_id'    => $partial_id,
+					'refund_lock' => 'woo_wallet_refund_partial_' . $partial_id,
+				);
+			}
+			// Also for category partial_payment: 1.6.3 stored full payments with it.
 			$ids = wc_get_orders(
 				array(
 					'type'           => 'shop_order',
@@ -1178,11 +1187,66 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					'return'         => 'ids',
 				)
 			);
-			return ! $ids ? null : array(
-				'kind'        => 'full',
-				'order_id'    => absint( $ids[0] ),
-				'refund_lock' => 'woo_wallet_order_refund_' . absint( $ids[0] ),
+			if ( $ids ) {
+				return array(
+					'kind'        => 'full',
+					'order_id'    => absint( $ids[0] ),
+					'refund_lock' => 'woo_wallet_order_refund_' . absint( $ids[0] ),
+				);
+			}
+			// Last: an order that has another customer now.
+			$partial_id = 'partial_payment' === $row->category ? $this->find_order_of_unlinked_partial_debit( $row, true ) : 0;
+			return ! $partial_id ? null : array(
+				'kind'        => 'partial',
+				'order_id'    => $partial_id,
+				'refund_lock' => 'woo_wallet_refund_partial_' . $partial_id,
 			);
+		}
+
+		/**
+		 * The order of a partial payment debited before 1.7.6, which has no link to it.
+		 *
+		 * @since 1.7.7
+		 * @param object $row          Debit row.
+		 * @param bool   $any_customer Also an order of another customer.
+		 * @return int Order id, 0 when none is found.
+		 */
+		private function find_order_of_unlinked_partial_debit( $row, bool $any_customer = false ): int {
+			$transaction_id = (int) $row->transaction_id;
+			$returned       = absint( get_wallet_transaction_meta( $transaction_id, '_partial_payment_returned', 0 ) );
+			if ( $returned ) {
+				return $returned; // Also once the order is deleted.
+			}
+			if ( (int) $row->blog_id !== get_current_blog_id() ) {
+				return 0; // On multisite the ledger is shared, the orders are not.
+			}
+			// The order still holds the debit's id. Ids start again after the wallet tables were
+			// emptied, so an order of another customer is the last choice. "1" is no id: the first versions
+			// stored it for every part-paid order.
+			foreach ( $transaction_id > 1 ? WOO_Wallet_Helper::get_order_ids_by_meta( '_partial_pay_through_wallet_compleate', (string) $transaction_id ) : array() as $id ) {
+				$order = wc_get_order( $id );
+				if ( ! $order || 'shop_order' !== $order->get_type() || WOO_Wallet_Helper::is_order_newer_than_transaction( $order, $row ) ) {
+					continue; // An order made after the debit is a copy.
+				}
+				if ( $any_customer || (int) $order->get_customer_id() === (int) $row->user_id ) {
+					return $id;
+				}
+			}
+			// A cancel took the id off the order. Its number is in the description of the debit.
+			$order = preg_match( '/#(\d+)\s*$/', (string) $row->details, $match ) ? wc_get_order( absint( $match[1] ) ) : false;
+			if ( ! $order || 'shop_order' !== $order->get_type() || (int) $order->get_customer_id() !== (int) $row->user_id
+				|| ! $order->get_meta( '_woo_wallet_partial_payment_refunded' )
+				|| absint( $order->get_transaction_id( 'edit' ) ) === $transaction_id // Paid in full with this debit later.
+				|| WOO_Wallet_Helper::is_order_newer_than_transaction( $order, $row ) ) {
+				return 0;
+			}
+			// Another debit that only names the order. Not asked for category partial_payment: an order
+			// debited again after a reopen holds the amount of the second debit.
+			$base = (float) $order->get_meta( '_partial_payment_base_amount' );
+			if ( 'partial_payment' !== $row->category && $base > 0 && $order->get_meta( '_partial_payment_base_currency' ) === $row->currency && abs( $base - (float) $row->amount ) > 1e-6 ) {
+				return 0;
+			}
+			return $order->get_id();
 		}
 
 		/**
@@ -1213,8 +1277,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				}
 				if ( 'debit' !== $row->type || (int) $row->deleted ) {
 					$payment = null; // No longer live (purged during the wait): deleting it moves no money.
-				} elseif ( ! $payment && ( get_wallet_transaction_meta( $transaction_id, '_partial_payment_order_id', 0 ) || get_wallet_transaction_meta( $transaction_id, '_order_payment_order_id', 0 ) ) ) {
-					// Linked to its order after the look-up above, so its refund lock is not held.
+				} elseif ( ! $payment && ( get_wallet_transaction_meta( $transaction_id, '_partial_payment_order_id', 0 ) || get_wallet_transaction_meta( $transaction_id, '_order_payment_order_id', 0 ) || get_wallet_transaction_meta( $transaction_id, '_partial_payment_returned', 0 ) ) ) {
+					// Returned, or linked to its order after the look-up above, so its refund lock is not held.
 					return new WP_Error( 'woo_wallet_lock_timeout', __( 'Could not acquire wallet lock.', 'woo-wallet' ) );
 				}
 				if ( $payment && $this->is_order_debit_returned( $payment, $transaction_id ) ) {
@@ -2902,7 +2966,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					);
 				} catch ( \Throwable $e ) {
 					if ( $recorded ) {
-						$this->mark_partial_payment_debit_returned( $transaction_id, (int) $debit->user_id );
+						$this->mark_partial_payment_debit_returned( $transaction_id, (int) $debit->user_id, $order_id );
 						// Reversed: the order must not point at that debit again (a cancel would
 						// refund it twice). Its fee is now unpaid, so hold it as a failed debit.
 						$locked_order->update_meta_data( '_woo_wallet_partial_payment_debit_failed', 1 );
@@ -2922,7 +2986,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					$restore(); // Credit refused (e.g. locked wallet).
 					return false;
 				}
-				$this->mark_partial_payment_debit_returned( $transaction_id, (int) $debit->user_id );
+				$this->mark_partial_payment_debit_returned( $transaction_id, (int) $debit->user_id, $order_id );
 
 				/**
 				 * The order's wallet payment was returned because its fee changed on a resumed
@@ -3033,7 +3097,10 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			}
 			return absint( $order->get_meta( '_partial_pay_through_wallet_compleate' ) ) !== $transaction_id
 				|| (float) $order->get_meta( '_woo_wallet_partial_refunded_total' ) > 0
-				|| (float) $order->get_meta( '_woo_wallet_partial_refunded_base_total' ) > 0;
+				|| (float) $order->get_meta( '_woo_wallet_partial_refunded_base_total' ) > 0
+				// The Refund button of 1.2.6 to 1.6.8 kept the marker and stored only the id of its
+				// credit. A debit newer than that credit was taken after a reopen, and is live.
+				|| absint( $order->get_meta( '_partial_payment_refund_id' ) ) > $transaction_id;
 		}
 
 		/**
@@ -3104,12 +3171,13 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 *
 		 * @param int $transaction_id Debit.
 		 * @param int $user_id        Its customer.
+		 * @param int $order_id       Order it paid: names it for a debit without a link (before 1.7.6).
 		 * @return void
 		 * @since 1.7.7
 		 */
-		private function mark_partial_payment_debit_returned( int $transaction_id, int $user_id ): void {
+		private function mark_partial_payment_debit_returned( int $transaction_id, int $user_id, int $order_id ): void {
 			if ( $transaction_id && ! get_wallet_transaction_meta( $transaction_id, '_partial_payment_returned' ) ) {
-				update_wallet_transaction_meta( $transaction_id, '_partial_payment_returned', 1, $user_id );
+				update_wallet_transaction_meta( $transaction_id, '_partial_payment_returned', $order_id, $user_id );
 			}
 		}
 
@@ -3130,16 +3198,27 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			if ( ! $order_id || ( 'before_delete_post' === current_action() && 'shop_order' !== get_post_type( $order_id ) ) ) {
 				return;
 			}
-			// By the debit's link: a cancel takes the marker off the order.
-			$debits = $wpdb->get_results( $wpdb->prepare( "SELECT t.transaction_id, t.user_id FROM {$wpdb->base_prefix}woo_wallet_transaction_meta m JOIN {$wpdb->base_prefix}woo_wallet_transactions t ON t.transaction_id = m.transaction_id WHERE m.meta_key = '_partial_payment_order_id' AND m.meta_value = %s AND t.blog_id = %d AND t.type = 'debit' AND t.deleted = 0", (string) $order_id, get_current_blog_id() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+			// By the debit's link: a cancel takes the marker off the order. Debits from before 1.7.6
+			// have none: by the marker, or by the order number in the description.
+			$order  = wc_get_order( $order_id );
+			$debits = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+				$wpdb->prepare(
+					"SELECT t.transaction_id, t.user_id FROM {$wpdb->base_prefix}woo_wallet_transaction_meta m JOIN {$wpdb->base_prefix}woo_wallet_transactions t ON t.transaction_id = m.transaction_id WHERE m.meta_key = '_partial_payment_order_id' AND m.meta_value = %s AND t.blog_id = %d AND t.type = 'debit' AND t.deleted = 0
+					UNION SELECT transaction_id, user_id FROM {$wpdb->base_prefix}woo_wallet_transactions WHERE transaction_id = %d AND type = 'debit' AND deleted = 0
+					UNION SELECT transaction_id, user_id FROM {$wpdb->base_prefix}woo_wallet_transactions WHERE user_id = %d AND user_id > 0 AND blog_id = %d AND type = 'debit' AND deleted = 0 AND details LIKE %s",
+					(string) $order_id,
+					get_current_blog_id(),
+					$order ? absint( $order->get_meta( '_partial_pay_through_wallet_compleate' ) ) : 0,
+					$order ? $order->get_customer_id() : 0,
+					get_current_blog_id(),
+					'%#' . $order_id
+				)
+			);
 			try {
 				foreach ( $debits as $debit ) {
-					$payment = array(
-						'kind'     => 'partial',
-						'order_id' => $order_id,
-					);
-					if ( $this->is_order_debit_returned( $payment, (int) $debit->transaction_id ) ) {
-						$this->mark_partial_payment_debit_returned( (int) $debit->transaction_id, (int) $debit->user_id );
+					$payment = $this->find_order_of_debit( (int) $debit->transaction_id );
+					if ( $payment && 'partial' === $payment['kind'] && $payment['order_id'] === $order_id && $this->is_order_debit_returned( $payment, (int) $debit->transaction_id ) ) {
+						$this->mark_partial_payment_debit_returned( (int) $debit->transaction_id, (int) $debit->user_id, $order_id );
 					}
 				}
 			} catch ( Throwable $e ) { // Never stop the deletion.
@@ -3345,7 +3424,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			$debit_id      = absint( $order->get_meta( '_partial_pay_through_wallet_compleate' ) );
 			if ( $base_amount <= 0 || ! $base_currency || $partial_payment_amount <= 0 ) {
 				if ( $refund_gross > 0 && $this->accepts_currency( $this->get_partial_payment_paid_currency( $order ) ) ) {
-					$this->mark_partial_payment_debit_returned( $debit_id, (int) $order->get_customer_id() );
+					$this->mark_partial_payment_debit_returned( $debit_id, (int) $order->get_customer_id(), $order->get_id() );
 				}
 				return array(
 					'amount'   => $refund_gross,
@@ -3370,7 +3449,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 
 			$order->update_meta_data( '_woo_wallet_partial_refunded_base_total', $base_refunded + $amount );
 			if ( $amount > 0 && $this->accepts_currency( $base_currency ) ) {
-				$this->mark_partial_payment_debit_returned( $debit_id, (int) $order->get_customer_id() );
+				$this->mark_partial_payment_debit_returned( $debit_id, (int) $order->get_customer_id(), $order->get_id() );
 			}
 			return array(
 				'amount'   => $amount,

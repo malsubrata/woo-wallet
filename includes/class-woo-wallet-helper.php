@@ -450,7 +450,7 @@ class WOO_Wallet_Helper {
 	const ORDER_WALLET_RECORDS = array(
 		'partial'  => array(
 			'ids'  => array( '_partial_pay_through_wallet_compleate' ),
-			'keys' => array( '_partial_payment_base_amount', '_partial_payment_base_currency', '_woo_wallet_partial_debit_deleted', '_woo_wallet_partial_debit_deleted_unpaid', '_woo_wallet_partial_payment_cancel_reversed', '_woo_wallet_partial_payment_debit_failed', '_woo_wallet_partial_payment_redebit_refused', '_woo_wallet_partial_payment_refunded', '_woo_wallet_partial_payment_refunded_unpaid', '_woo_wallet_partial_payment_review_noted', '_woo_wallet_partial_payment_review_released', '_woo_wallet_partial_refunded_base_total', '_woo_wallet_partial_refunded_total', '_woo_wallet_partial_refund_ids', '_woo_wallet_started_share' ),
+			'keys' => array( '_partial_payment_base_amount', '_partial_payment_base_currency', '_partial_payment_refund_id', '_woo_wallet_partial_debit_deleted', '_woo_wallet_partial_debit_deleted_unpaid', '_woo_wallet_partial_payment_cancel_reversed', '_woo_wallet_partial_payment_debit_failed', '_woo_wallet_partial_payment_redebit_refused', '_woo_wallet_partial_payment_refunded', '_woo_wallet_partial_payment_refunded_unpaid', '_woo_wallet_partial_payment_review_noted', '_woo_wallet_partial_payment_review_released', '_woo_wallet_partial_refunded_base_total', '_woo_wallet_partial_refunded_total', '_woo_wallet_partial_refund_ids', '_woo_wallet_started_share' ),
 		),
 		'topup'    => array(
 			'ids'  => array( '_wallet_payment_transaction_id' ),
@@ -569,17 +569,29 @@ class WOO_Wallet_Helper {
 	 * @return bool
 	 */
 	private static function is_transaction_of_older_order( $order, string $key, $value ): bool {
-		global $wpdb;
 		$ids = array_filter( array_map( 'absint', (array) $value ) );
 		// The latest one: a copy that added its own to a copied list keeps the list.
 		if ( ! $ids || max( $ids ) <= 1 || ! self::is_order_newer_than_transaction( $order, get_wallet_transaction( max( $ids ) ) ) ) {
 			return false;
 		}
+		$same = self::get_order_ids_by_meta( $key, maybe_serialize( $value ) );
+		return $same && $same[0] < $order->get_id();
+	}
+
+	/**
+	 * Orders that hold a meta value, oldest first. At most 20.
+	 *
+	 * @since 1.7.7
+	 * @param string $key   Meta key.
+	 * @param string $value Stored value.
+	 * @return int[] Order ids.
+	 */
+	public static function get_order_ids_by_meta( string $key, string $value ): array {
+		global $wpdb;
 		$hpos  = \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled();
 		$table = $hpos ? $wpdb->prefix . 'wc_orders_meta' : $wpdb->postmeta;
 		$id    = $hpos ? 'order_id' : 'post_id';
-		$first = $wpdb->get_var( $wpdb->prepare( "SELECT MIN({$id}) FROM {$table} WHERE meta_key = %s AND meta_value = %s", $key, maybe_serialize( $value ) ) ); // phpcs:ignore WordPress.DB, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		return $first && (int) $first < $order->get_id();
+		return array_map( 'intval', $wpdb->get_col( $wpdb->prepare( "SELECT DISTINCT {$id} FROM {$table} WHERE meta_key = %s AND meta_value = %s ORDER BY {$id} LIMIT 20", $key, $value ) ) ); // phpcs:ignore WordPress.DB, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 	}
 
 
