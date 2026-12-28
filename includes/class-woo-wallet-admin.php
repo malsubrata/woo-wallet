@@ -1395,7 +1395,9 @@ if ( ! class_exists( 'Woo_Wallet_Admin' ) ) {
 			// or recalculating takes it back (1.7.6). Only if it was credited: this action never
 			// grants a coupon cashback the credit path withheld.
 			if ( $order->get_meta( '_coupon_cashback_transaction_id' ) ) {
-				$new_cashback += woo_wallet()->wallet->get_order_coupon_cashback_amount( $order, (float) get_total_order_cashback_amount( $order->get_id(), array( '_coupon_cashback_transaction_id' ) ) );
+				// Kept cashback comes off the general cashback first, then off the coupon's (1.7.7).
+				$coupon_credited = (float) get_total_order_cashback_amount( $order->get_id(), array( '_coupon_cashback_transaction_id' ) ) + max( 0.0, woo_wallet()->wallet->get_kept_cashback( $order ) - $new_cashback );
+				$new_cashback   += woo_wallet()->wallet->get_order_coupon_cashback_amount( $order, $coupon_credited );
 			}
 
 			// Sum the existing credited rows via the array-aware reader.
@@ -1407,7 +1409,7 @@ if ( ! class_exists( 'Woo_Wallet_Admin' ) ) {
 				return;
 			}
 
-			$delta = $new_cashback - $existing_cashback;
+			$delta = woo_wallet()->wallet->get_cashback_target( $order, $new_cashback ) - $existing_cashback;
 
 			if ( abs( $delta ) < 0.001 ) {
 				// No change — surface admin notice instead of writing a no-op row.

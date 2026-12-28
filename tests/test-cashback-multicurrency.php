@@ -475,7 +475,7 @@ class Test_Cashback_Multicurrency extends WP_UnitTestCase {
 	/**
 	 * M3: the cancel clawback runs under the per-order cashback lock that Recalculate and
 	 * the cashback credit take. While another request holds it, the cancel takes nothing
-	 * and leaves a "did not complete" note (it used to read the total and claw unlocked,
+	 * and leaves a "was busy" note (it used to read the total and claw unlocked,
 	 * racing Recalculate's delta).
 	 */
 	public function test_cancel_clawback_waits_for_the_cashback_lock() {
@@ -503,7 +503,14 @@ class Test_Cashback_Multicurrency extends WP_UnitTestCase {
 
 		$this->assertEqualsWithDelta( 105.0, $this->ledger( $user ), 0.01, 'Nothing clawed while locked.' );
 		$notes = wp_list_pluck( wc_get_order_notes( array( 'order_id' => $order->get_id() ) ), 'content' );
-		$this->assertNotEmpty( preg_grep( '/did not complete/', $notes ) );
+		$this->assertNotEmpty( preg_grep( '/cashback of this order was busy/', $notes ) );
+
+		// Following the note takes it back, once.
+		foreach ( array( 1, 2 ) as $i ) {
+			wc_get_order( $order->get_id() )->update_status( 'pending' );
+			wc_get_order( $order->get_id() )->update_status( 'cancelled' );
+			$this->assertEqualsWithDelta( 100.0, $this->ledger( $user ), 0.01, "Note followed, $i" );
+		}
 	}
 
 	/**

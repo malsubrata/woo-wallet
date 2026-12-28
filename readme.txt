@@ -164,6 +164,8 @@ Nothing is sent unless the administrator ticks the consent box (unticked by defa
 * Fix - Retrying a declined card keeps the wallet amount in more cases, and the block checkout stops if the total rose during the click.
 * Fix - Orders paid without the wallet amount their payment started with go on hold for review.
 * Fix - A wallet payment, top-up, cashback or refund is no longer recorded twice when another plugin fails while the transaction or its order is being saved. The failure is written to the WooCommerce log (source: woo-wallet).
+* Fix - Reopening a cancelled order no longer credits cashback the customer had already spent a second time.
+* Fix - Cashback is no longer credited to an order that is cancelled, refunded, failed or in the trash.
 * Fix - A wallet-paid order that was refunded to the wallet in full, reopened and paid with the wallet again is charged again. This includes payments completed by other plugins or the REST API. An order note tells you how to refund the new payment.
 * Tweak - Coupon cashback is a separate fee line on new orders on every store. Stores updated from a version before 1.6.1 see it for the first time: block checkout orders now show the full coupon discount, so discount and fee totals in reports change.
 * Tweak - When the wallet amount cannot be taken, checkout stops before the card is charged and the order stays payable.

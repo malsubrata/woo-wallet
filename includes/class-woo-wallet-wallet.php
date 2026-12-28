@@ -1599,6 +1599,68 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		}
 
 		/**
+		 * No cashback for an order in this status, whatever hook asks for it: a paid-status hook can
+		 * arrive after another request cancelled the order. A status the store chose to credit counts.
+		 *
+		 * @since 1.7.7
+		 * @param WC_Order $order Order, read under the cashback lock.
+		 * @return bool
+		 */
+		private function is_cashback_refused_by_status( $order ): bool {
+			return $order->has_status( array_diff( array( 'cancelled', 'refunded', 'failed', 'trash' ), WOO_Wallet_Helper::get_cashback_order_statuses() ) );
+		}
+
+		/**
+		 * Cashback the customer already spent when earlier cancels of this order took it back.
+		 *
+		 * It was never recovered, so a new credit after a reopen is only for the rest.
+		 *
+		 * @since 1.7.7
+		 * @param WC_Order $order Order.
+		 * @return float Order currency, 0 when none.
+		 */
+		public function get_kept_cashback( $order ): float {
+			$parts = explode( '|', (string) $order->get_meta( '_cashback_kept_after_cancel' ) );
+			if ( 4 !== count( $parts ) || (int) $parts[0] !== $order->get_id() || (int) $parts[1] !== $order->get_customer_id() ) {
+				return 0.0; // None, copied from another order, or kept by an earlier customer.
+			}
+			$to = strtoupper( (string) $order->get_currency( 'edit' ) );
+			return $parts[2] === $to || ! class_exists( 'Woo_Wallet_Currency_Manager' ) ? (float) $parts[3] : (float) Woo_Wallet_Currency_Manager::instance()->convert( (float) $parts[3], $parts[2], $to );
+		}
+
+		/**
+		 * What an order's credited cashback should add up to, given what the customer already kept.
+		 *
+		 * @since 1.7.7
+		 * @param WC_Order $order  Order.
+		 * @param float    $target Cashback due, order currency.
+		 * @return float
+		 */
+		public function get_cashback_target( $order, float $target ): float {
+			return max( 0.0, $target - $this->get_kept_cashback( $order ) );
+		}
+
+		/**
+		 * Take kept cashback off an amount about to be credited.
+		 *
+		 * @since 1.7.7
+		 * @param float    $amount Amount, order currency.
+		 * @param float    $kept   Kept cashback, order currency; lowered by what is used up.
+		 * @param WC_Order $order  Order.
+		 * @return float Amount left to credit; 0 when under one ledger unit.
+		 */
+		private function take_off_kept_cashback( float $amount, float &$kept, $order ): float {
+			if ( $kept <= 0 || $amount <= 0 ) {
+				return $amount;
+			}
+			$used  = min( $kept, $amount );
+			$kept -= $used;
+			$left  = round( $amount - $used, 6 );
+			$ledger = $this->to_ledger_amount( $left, $order->get_currency( 'edit' ) );
+			return $left <= 0 || ( $ledger['priceable'] && $ledger['amount'] <= 0 ) ? 0.0 : $left;
+		}
+
+		/**
 		 * Process wallet cashback.
 		 *
 		 * Serialized via a per-order GET_LOCK so that duplicate `processing`/
@@ -1639,6 +1701,9 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				if ( ! $order ) {
 					return;
 				}
+				if ( $this->is_cashback_refused_by_status( $order ) ) {
+					return;
+				}
 				// Wallet share not paid (the 1.7.6 review hold): no cashback until it is paid or
 				// an admin releases it. Only the hold: another plugin moving the order on (an
 				// auto-complete) must not cost the customer the cashback.
@@ -1657,13 +1722,23 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				}
 
 				$existing_general_ids = $order->get_meta( '_general_cashback_transaction_id', true );
-				$has_general          = ! empty( $existing_general_ids );
+				// A Recalculate adjustment already settled the general part, also when none was credited before (1.7.7).
+				$has_general          = ! empty( $existing_general_ids ) || ! empty( $order->get_meta( '_cashback_adjustment_transaction_id' ) );
+
+				$kept     = $this->get_kept_cashback( $order );
+				$credited = false;
 
 				/* General Cashback */
-				if ( apply_filters( 'process_woo_wallet_general_cashback', ! $has_general && $order->get_customer_id(), $order ) && woo_wallet()->cashback->calculate_cashback( false, $order->get_id() ) ) {
+				$credit_general = apply_filters( 'process_woo_wallet_general_cashback', ! $has_general && $order->get_customer_id(), $order );
+				$general_amount = 0.0;
+				if ( $credit_general || ( $kept > 0 && $has_general ) ) {
+					// Also when credited before: the part it used up must not lower the coupon cashback again.
+					$general_amount = $this->take_off_kept_cashback( (float) woo_wallet()->cashback->calculate_cashback( false, $order->get_id() ), $kept, $order );
+				}
+				if ( $credit_general && $general_amount ) {
 					$transaction_id = $this->credit(
 						$order->get_customer_id(),
-						woo_wallet()->cashback->calculate_cashback( false, $order->get_id() ),
+						$general_amount,
 						__( 'Wallet credit through cashback #', 'woo-wallet' ) . $order->get_order_number(),
 						array(
 							'for'      => 'cashback',
@@ -1672,6 +1747,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 						)
 					);
 					if ( $transaction_id ) {
+						$credited = true;
 						$this->append_cashback_transaction_id( $order, '_general_cashback_transaction_id', $transaction_id );
 
 						/**
@@ -1701,7 +1777,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 
 				/* Coupon Cashback — recompute from live order coupons at credit time (R7) */
 				if ( apply_filters( 'process_woo_wallet_coupon_cashback', ! $has_coupon && $order->get_customer_id(), $order ) ) {
-					$coupon_cashback_amount = $this->get_order_coupon_cashback_amount( $order );
+					$coupon_cashback_amount = $this->take_off_kept_cashback( (float) $this->get_order_coupon_cashback_amount( $order ), $kept, $order );
 					if ( $coupon_cashback_amount ) {
 						$transaction_id = $this->credit(
 							$order->get_customer_id(),
@@ -1714,6 +1790,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 							)
 						);
 						if ( $transaction_id ) {
+							$credited = true;
 							$this->append_cashback_transaction_id( $order, '_coupon_cashback_transaction_id', $transaction_id );
 
 							/** @see woo_wallet_cashback_expiry_timestamp above */
@@ -1725,6 +1802,9 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 							do_action( 'woo_wallet_coupon_cashback_credited', $transaction_id, $order );
 						}
 					}
+				}
+				if ( $credited ) {
+					$this->claw_back_if_cancelled( $order_id );
 				}
 			} finally {
 				$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
@@ -3568,7 +3648,37 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				}
 			}
 
-			/** Debit cashback amount * */
+			$this->claw_back_cancelled_cashback( $order_id );
+		}
+
+		/**
+		 * After a cashback credit: another request may have cancelled the order meanwhile and given
+		 * up waiting for the cashback lock. Caller holds that lock.
+		 *
+		 * @since 1.7.7
+		 * @param int $order_id Order id.
+		 * @return void
+		 */
+		private function claw_back_if_cancelled( $order_id ): void {
+			$order = WOO_Wallet_Helper::get_order_for_update( $order_id );
+			if ( $order && $order->has_status( 'cancelled' ) && $this->is_cashback_refused_by_status( $order ) ) {
+				$this->claw_back_cancelled_cashback( $order_id );
+			}
+		}
+
+		/**
+		 * Take the cashback of a cancelled order back.
+		 *
+		 * @since 1.7.7 Split from process_cancelled_order().
+		 * @param int $order_id Order id.
+		 * @return void
+		 */
+		private function claw_back_cancelled_cashback( $order_id ): void {
+			global $wpdb;
+			$order = wc_get_order( $order_id );
+			if ( ! $order ) {
+				return;
+			}
 			// Under the per-order cashback lock, like process_refunded_order(): Recalculate
 			// (adjust_cashback) and a late credit (wallet_cashback) take it too, so the total
 			// read here cannot change before the clawback is written (1.7.6). Lock order is
@@ -3577,10 +3687,9 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			$lock_timeout = (int) apply_filters( 'woo_wallet_db_lock_timeout', 5, $order->get_customer_id() );
 			$got_lock     = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $lock_name, $lock_timeout ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
 			if ( '1' !== $got_lock && 1 !== $got_lock ) {
-				$total_cashback_amount = (float) get_total_order_cashback_amount( $order_id );
-				if ( $total_cashback_amount > 0 ) {
-					$this->add_clawback_not_completed_note( $order, $total_cashback_amount );
-				}
+				// Another request is crediting or taking back this cashback, and may finish the job: no
+				// "by hand" here. Also when none is seen yet: that credit may just not be saved.
+				WOO_Wallet_Helper::add_wallet_order_note( $order, __( 'The cashback of this order was busy when it was cancelled. If cashback was credited and no later note says it was taken back, change the order status to Pending payment, then to Cancelled. Do not take it back by hand.', 'woo-wallet' ) );
 				return;
 			}
 
@@ -3845,6 +3954,19 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				// reset the tracking with them so that new credit is clawed back in full.
 				// Adjustment ids go too: get_total_order_cashback_amount() counts them, and with
 				// the tracking reset a stale one would be clawed again on every re-cancel (1.7.6).
+				// What was spent stays known, in the ledger currency, or a reopen would credit it again (1.7.7).
+				$shortfall = (float) $order->get_meta( '_cashback_clawback_shortfall' );
+				if ( $shortfall > 0 ) {
+					$kept = $convert( $this->get_kept_cashback( $order ), $order_currency, $ledger_currency );
+					$kept = implode( '|', array( $order->get_id(), $customer_id, $ledger_currency, wc_format_decimal( $kept + $shortfall, 6 ) ) );
+					$order->update_meta_data( '_cashback_kept_after_cancel', $kept );
+					// First, and on its own: with the markers gone and this not stored, a reopen would
+					// credit everything. With the markers kept, it credits nothing.
+					WOO_Wallet_Helper::save_order_money_state( $order );
+					if ( $order->get_meta( '_cashback_kept_after_cancel' ) !== $kept ) {
+						return $moved;
+					}
+				}
 				$order->delete_meta_data( '_general_cashback_transaction_id' );
 				$order->delete_meta_data( '_coupon_cashback_transaction_id' );
 				$order->delete_meta_data( '_cashback_adjustment_transaction_id' );
@@ -4016,8 +4138,9 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				if ( null !== $target ) {
 					// Delta from the net total read under the lock: a second click, or two
 					// concurrent ones, finds the first adjustment and writes nothing (1.7.6).
-					$delta = (float) $target - (float) get_total_order_cashback_amount( $order_id );
-					if ( abs( $delta ) < 0.001 ) {
+					// Kept cashback counts as credited; what was spent is not taken again (1.7.7).
+					$delta = $this->get_cashback_target( $order, (float) $target ) - (float) get_total_order_cashback_amount( $order_id );
+					if ( abs( $delta ) < 0.001 || ( $delta > 0 && $this->is_cashback_refused_by_status( $order ) ) ) {
 						return false;
 					}
 				}
@@ -4047,6 +4170,9 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					// Counted by get_total_order_cashback_amount(), so the order's cashback total
 					// (Recalculate, cancel/refund clawback) is net of every adjustment (1.7.6).
 					$this->append_cashback_transaction_id( $order, '_cashback_adjustment_transaction_id', $transaction_id );
+					if ( $delta > 0 ) {
+						$this->claw_back_if_cancelled( $order_id );
+					}
 				}
 			} finally {
 				$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
