@@ -176,6 +176,27 @@ class WOO_Wallet_Helper {
 	}
 
 	/**
+	 * Tell listeners about a ledger row that is saved. Never throws.
+	 *
+	 * The money has moved: an exception here made the caller lose the transaction id, and the
+	 * next attempt moved it again (1.7.7). Listeners after the one that threw do not run, as before.
+	 *
+	 * @since 1.7.7
+	 * @param int    $transaction_id Transaction id.
+	 * @param int    $user_id        Wallet owner.
+	 * @param float  $amount         Stored amount.
+	 * @param string $type           credit|debit.
+	 * @return void
+	 */
+	public static function announce_transaction( $transaction_id, $user_id, $amount, $type ): void {
+		try {
+			do_action( 'woo_wallet_transaction_recorded', $transaction_id, $user_id, $amount, $type );
+		} catch ( Throwable $e ) {
+			wc_get_logger()->error( sprintf( 'Transaction #%d is saved, but a woo_wallet_transaction_recorded listener failed: %s in %s:%d', $transaction_id, $e->getMessage(), $e->getFile(), $e->getLine() ), array( 'source' => 'woo-wallet' ) );
+		}
+	}
+
+	/**
 	 * Save order meta data.
 	 *
 	 * @param WC_Order|int $order order.

@@ -850,8 +850,8 @@ class Test_Partial_Payment_Resume extends WP_UnitTestCase {
 
 	/**
 	 * A listener on woo_wallet_transaction_recorded throws after the reversal credit is
-	 * saved: the order must not point at the reversed debit again, or a later cancel
-	 * refunds it a second time.
+	 * saved: the checkout goes on with the new amount, and a later cancel returns only that
+	 * (1.7.7; the exception used to stop it halfway).
 	 */
 	public function test_listener_throwing_after_reversal_credit_cannot_refund_twice() {
 		woo_wallet()->wallet->credit( $this->user_id, 200, 'seed' );
@@ -864,28 +864,15 @@ class Test_Partial_Payment_Resume extends WP_UnitTestCase {
 			}
 		};
 		add_action( 'woo_wallet_transaction_recorded', $boom, 10, 4 );
-		try {
-			woo_wallet()->wallet->woocommerce_order_processed( wc_get_order( $order->get_id() ) );
-			$this->fail( 'Exception must propagate.' );
-		} catch ( RuntimeException $e ) {
-			$this->assertSame( 'listener failed', $e->getMessage() );
-		} finally {
-			remove_action( 'woo_wallet_transaction_recorded', $boom, 10 );
-		}
-		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001, 'The 10 debit was returned.' );
+		$old = (int) wc_get_order( $order->get_id() )->get_meta( '_partial_pay_through_wallet_compleate' );
+		woo_wallet()->wallet->woocommerce_order_processed( wc_get_order( $order->get_id() ) );
+		remove_action( 'woo_wallet_transaction_recorded', $boom, 10 );
+		$this->assertEqualsWithDelta( 150.0, $this->raw(), 0.001, 'The 10 debit was returned, 50 taken.' );
 		$fresh = WOO_Wallet_Helper::get_order_for_update( $order->get_id() );
-		$this->assertEmpty( $fresh->get_meta( '_partial_pay_through_wallet_compleate' ) );
-		$this->assertSame( 'on-hold', $fresh->get_status() );
+		$this->assertGreaterThan( $old, (int) $fresh->get_meta( '_partial_pay_through_wallet_compleate' ) );
 
 		$fresh->update_status( 'cancelled' );
-		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001, 'Cancel must not refund the reversed debit again.' );
-
-		// The unpaid 50 fee keeps the order out of a paid status.
-		$order = wc_get_order( $order->get_id() );
-		$order->set_status( 'pending' );
-		$order->save();
-		wc_get_order( $order->get_id() )->payment_complete( 'txn_listener' );
-		$this->assertSame( 'on-hold', $this->status( $order->get_id() ) );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001, 'Cancel returns the 50, not the 10 again.' );
 	}
 
 	/**

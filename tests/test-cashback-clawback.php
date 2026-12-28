@@ -272,14 +272,8 @@ class Test_Cashback_Clawback extends WP_UnitTestCase {
 		};
 		add_action( 'woo_wallet_transaction_recorded', $throw );
 
-		try {
-			do_action( 'woocommerce_order_refunded', $order->get_id(), $refund->get_id() );
-			$this->fail( 'The exception should reach the caller.' );
-		} catch ( RuntimeException $e ) {
-			$this->assertSame( 'listener failed', $e->getMessage() );
-		} finally {
-			remove_action( 'woo_wallet_transaction_recorded', $throw );
-		}
+		do_action( 'woocommerce_order_refunded', $order->get_id(), $refund->get_id() ); // Does not throw (1.7.7).
+		remove_action( 'woo_wallet_transaction_recorded', $throw );
 		$this->assertEqualsWithDelta( 105, $this->balance(), 0.001, 'The row is committed.' );
 
 		do_action( 'woocommerce_order_refunded', $order->get_id(), $refund->get_id() );

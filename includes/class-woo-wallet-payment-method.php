@@ -184,11 +184,23 @@ if ( class_exists( 'WC_Payment_Gateway' ) ) {
 			if ( '1' !== (string) $got_lock ) {
 				throw new Exception( esc_html__( 'Something went wrong with processing payment please try again.', 'woo-wallet' ) );
 			}
+			$refund_lock = '';
 			try {
 				$order = WOO_Wallet_Helper::get_order_for_update( $order_id );
+				// Paid before: no refund of that payment may run while this one is decided and saved
+				// (1.7.7). Order payment lock, then refund lock, then user lock.
+				$earlier_lock = $order ? woo_wallet()->wallet->get_earlier_payment_refund_lock( $order ) : '';
+				if ( $earlier_lock ) {
+					if ( '1' !== (string) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $earlier_lock, $lock_timeout ) ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+						throw new Exception( esc_html__( 'Something went wrong with processing payment please try again.', 'woo-wallet' ) );
+					}
+					$refund_lock = $earlier_lock;
+					$order       = WOO_Wallet_Helper::get_order_for_update( $order_id );
+				}
 				if ( ! $order || 'wallet' !== $order->get_payment_method( 'edit' ) || woo_wallet()->wallet->is_order_debited( $order ) || ! $order->has_status( apply_filters( 'woocommerce_valid_order_statuses_for_payment_complete', array( 'on-hold', 'pending', 'failed', 'cancelled' ), $order ) ) ) {
 					return;
 				}
+				$paid_again = woo_wallet()->wallet->close_earlier_wallet_payments( $order );
 				// Named, never 0: debit( 0 ) falls back to the last user the wallet object handled.
 				$payer_id        = woo_wallet()->wallet->get_order_payer_id( $order );
 				$wallet_response = ! $payer_id ? false : woo_wallet()->wallet->debit(
@@ -206,6 +218,9 @@ if ( class_exists( 'WC_Payment_Gateway' ) ) {
 					$order->set_transaction_id( $wallet_response );
 					$order->save();
 					update_wallet_transaction_meta( $wallet_response, '_order_payment_order_id', $order->get_id(), $payer_id );
+					if ( $paid_again ) {
+						woo_wallet()->wallet->note_paid_again( $order );
+					}
 				} elseif ( ! woo_wallet()->wallet->accepts_currency( $order->get_currency( 'edit' ) ) ) {
 					$order->add_order_note( Woo_Wallet_Wallet::unpriceable_currency_message( $order->get_currency( 'edit' ) ) );
 					throw new Exception( esc_html__( 'Wallet payment is not available in this currency. Please choose another currency or payment method.', 'woo-wallet' ) );
@@ -213,6 +228,9 @@ if ( class_exists( 'WC_Payment_Gateway' ) ) {
 					throw new Exception( esc_html__( 'Something went wrong with processing payment please try again.', 'woo-wallet' ) );
 				}
 			} finally {
+				if ( $refund_lock ) {
+					$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $refund_lock ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+				}
 				$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
 			}
 			do_action( 'woo_wallet_payment_processed', $order_id, $wallet_response );

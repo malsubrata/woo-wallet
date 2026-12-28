@@ -445,6 +445,275 @@ class Test_Wallet_Refund_Fx extends WP_UnitTestCase {
 	}
 
 	/**
+	 * N1: refunded in full to the wallet, reopened and paid by the wallet again: charged again,
+	 * not free. The first payment stays closed and the second can be refunded once.
+	 *
+	 * @dataProvider full_payments
+	 *
+	 * @param string $currency order currency.
+	 * @param string $active   active currency.
+	 * @param float  $total    order total.
+	 * @param float  $base     base debited.
+	 * @param bool   $linked   debit linked to its order.
+	 */
+	public function test_reopened_order_with_a_refunded_payment_is_charged_again( $currency, $active, $total, $base, $linked ) {
+		$order = $this->full_payment( $currency, $active, $total, $base, $linked );
+		$first = (int) $order->get_transaction_id();
+		$this->refund( $order, $total );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+		// As if refunded before 1.7.7: only the order has the counters.
+		$GLOBALS['wpdb']->delete( "{$GLOBALS['wpdb']->base_prefix}woo_wallet_transaction_meta", array( 'transaction_id' => $first, 'meta_key' => '_order_payment_refunded' ) ); // phpcs:ignore WordPress.DB
+
+		wc_get_order( $order->get_id() )->update_status( 'pending' );
+		wc_get_order( $order->get_id() )->payment_complete();
+		$order = wc_get_order( $order->get_id() );
+		$this->assertTrue( $order->is_paid() );
+		$this->assertNotSame( $first, (int) $order->get_transaction_id() );
+		$this->assertEqualsWithDelta( 200.0 - $base, $this->raw(), 0.001, 'Charged again.' );
+
+		do_action( 'woocommerce_pre_payment_complete', $order->get_id(), '' );
+		$order->update_status( 'pending' );
+		wc_get_order( $order->get_id() )->payment_complete();
+		$this->assertEqualsWithDelta( 200.0 - $base, $this->raw(), 0.001, 'Only once.' );
+
+		$this->assertWPError( woo_wallet()->wallet->delete_transaction( $first ), 'The first payment was already returned.' );
+
+		// WooCommerce counts the old refund against the total until staff delete it.
+		foreach ( wc_get_order( $order->get_id() )->get_refunds() as $refund ) {
+			$refund->delete( true );
+		}
+		wp_cache_flush(); // As in the next request: the order caches its refund total.
+		$half = $total / 2;
+		$this->refund( wc_get_order( $order->get_id() ), $half );
+		$this->assertEqualsWithDelta( 200.0 - $base / 2, $this->raw(), 0.001 );
+		$this->refund( wc_get_order( $order->get_id() ), $half );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+		$this->assertFalse( woo_wallet()->wallet->can_refund_to_wallet( wc_get_order( $order->get_id() ), $total ) );
+	}
+
+	/**
+	 * N1: part of the payment is still with the store, or it was refunded outside the wallet:
+	 * the wallet did not return it all, so a reopened order is not charged again.
+	 */
+	public function test_reopened_order_with_a_payment_not_fully_returned_is_not_charged_again() {
+		foreach ( array( 'partial', 'manual' ) as $case ) {
+			$order  = $this->full_payment( 'INR', 'EUR', 830.0, 10.0, true );
+			$before = $this->raw();
+			if ( 'partial' === $case ) {
+				$this->refund( $order, 415.0 );
+				$before += 5.0;
+			} else {
+				wc_create_refund( array( 'order_id' => $order->get_id(), 'amount' => 830.0, 'refund_payment' => false ) );
+			}
+			wc_get_order( $order->get_id() )->update_status( 'pending' );
+			wc_get_order( $order->get_id() )->payment_complete();
+			$this->assertEqualsWithDelta( $before, $this->raw(), 0.001, $case );
+			woo_wallet()->wallet->credit( $this->user_id, 200.0 - $this->raw(), 'reset', array( 'currency' => 'USD' ) );
+		}
+	}
+
+	/**
+	 * N1: reopened, but the balance is spent: the payment is refused, the order stays unpaid and
+	 * the first payment still counts as returned.
+	 */
+	public function test_reopened_order_without_balance_stays_unpaid() {
+		$order = $this->full_payment( 'EUR', 'USD', 100.0, 108.0, true );
+		$first = (int) $order->get_transaction_id();
+		$this->refund( $order, 100.0 );
+		woo_wallet()->wallet->debit( $this->user_id, 150, 'spent', array( 'currency' => 'USD' ) );
+		wc_get_order( $order->get_id() )->update_status( 'pending' );
+		wc_get_order( $order->get_id() )->payment_complete();
+		$this->assertFalse( wc_get_order( $order->get_id() )->is_paid() );
+		$this->assertEqualsWithDelta( 50.0, $this->raw(), 0.001 );
+		$this->assertWPError( woo_wallet()->wallet->delete_transaction( $first ) );
+		$this->assertFalse( woo_wallet()->wallet->can_refund_to_wallet( wc_get_order( $order->get_id() ), 100.0 ) );
+	}
+
+	/**
+	 * N1: the order was split and its whole payment returned on both halves; the reopened half
+	 * pays for itself, and the other half still cannot be refunded again.
+	 */
+	public function test_reopened_half_of_a_refunded_split_order_is_charged_again() {
+		$order = $this->full_payment( 'INR', 'EUR', 8300.0, 100.0, true );
+		list( $order, $other ) = $this->split( $order, 8300.0 );
+		$this->refund( wc_get_order( $order->get_id() ), 4150.0 );
+		$this->refund( wc_get_order( $other->get_id() ), 4150.0 );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+		wc_get_order( $order->get_id() )->update_status( 'pending' );
+		wc_get_order( $order->get_id() )->payment_complete();
+		$this->assertEqualsWithDelta( 150.0, $this->raw(), 0.001 );
+		$this->assertFalse( woo_wallet()->wallet->can_refund_to_wallet( wc_get_order( $other->get_id() ), 4150.0 ) );
+	}
+
+	/**
+	 * Make a refunded payment look like one refunded by an older version: only the order's own
+	 * counters, and before 1.7.6 no link from the debit to the order.
+	 *
+	 * @param int  $transaction_id Debit.
+	 * @param bool $linked         Keep the link.
+	 */
+	private function age_refunded_payment( $transaction_id, $linked ) {
+		global $wpdb;
+		foreach ( $linked ? array( '_order_payment_refunded' ) : array( '_order_payment_refunded', '_order_payment_order_id' ) as $key ) {
+			$wpdb->delete( "{$wpdb->base_prefix}woo_wallet_transaction_meta", array( 'transaction_id' => $transaction_id, 'meta_key' => $key ) ); // phpcs:ignore WordPress.DB
+		}
+	}
+
+	/**
+	 * Audit F1: refunded by an older version, reopened and paid again: the first debit still
+	 * cannot be deleted, soft, hard or in bulk.
+	 */
+	public function test_first_payment_from_an_older_version_stays_closed_after_paying_again() {
+		foreach ( array( true, false ) as $linked ) {
+			$order = $this->full_payment( 'INR', 'EUR', 8300.0, 100.0, true );
+			$first = (int) $order->get_transaction_id();
+			$this->refund( $order, 8300.0 );
+			$this->age_refunded_payment( $first, $linked );
+			wc_get_order( $order->get_id() )->update_status( 'pending' );
+			wc_get_order( $order->get_id() )->payment_complete();
+			$this->assertEqualsWithDelta( 100.0, $this->raw(), 0.001 );
+			$this->assertWPError( woo_wallet()->wallet->get_delete_refusal( $first ) );
+			$this->assertWPError( woo_wallet()->wallet->delete_transaction( $first ) );
+			$this->assertWPError( woo_wallet()->wallet->delete_transaction( $first, true ) );
+			woo_wallet()->wallet->credit( $this->user_id, 100, 'reset', array( 'currency' => 'USD' ) );
+		}
+	}
+
+	/**
+	 * Audit F1, second route: a failed card attempt replaced the transaction id in between.
+	 */
+	public function test_first_payment_stays_closed_after_a_card_attempt_and_paying_again() {
+		$order = $this->full_payment( 'EUR', 'USD', 50.0, 54.0, true );
+		$first = (int) $order->get_transaction_id();
+		$this->refund( $order, 50.0 );
+		$this->age_refunded_payment( $first, true );
+		$order = wc_get_order( $order->get_id() );
+		$order->set_transaction_id( 'pi_failed' );
+		$order->set_status( 'pending' );
+		$order->save();
+		wc_get_order( $order->get_id() )->payment_complete();
+		$this->assertEqualsWithDelta( 146.0, $this->raw(), 0.001 );
+		$this->assertWPError( woo_wallet()->wallet->delete_transaction( $first ) );
+	}
+
+	/**
+	 * Audit F2: the order's counter belongs to another payment (copied order, or an earlier
+	 * payment replaced on 1.7.6). The live payment is not taken for returned, nor taken again.
+	 */
+	public function test_counter_of_another_payment_does_not_charge_again() {
+		$order = $this->full_payment( 'INR', 'EUR', 8300.0, 100.0, true );
+		$first = (int) $order->get_transaction_id();
+		$order->update_meta_data( '_woo_wallet_refunded_base_total', 100 );
+		$order->update_meta_data( '_woo_wallet_refunded_order_total', 8300 );
+		$order->save();
+		wc_get_order( $order->get_id() )->update_status( 'pending' );
+		wc_get_order( $order->get_id() )->payment_complete();
+		$this->assertEqualsWithDelta( 100.0, $this->raw(), 0.001, 'No refund on the order.' );
+
+		// A refund older than the payment, and a small one after it, do not explain the counter either.
+		$old = wc_create_refund( array( 'order_id' => $order->get_id(), 'amount' => 8000.0 ) );
+		$old->set_date_created( time() - DAY_IN_SECONDS );
+		$old->save();
+		wc_create_refund( array( 'order_id' => $order->get_id(), 'amount' => 83.0 ) );
+		wp_cache_flush();
+		wc_get_order( $order->get_id() )->update_status( 'pending' );
+		wc_get_order( $order->get_id() )->payment_complete();
+		$this->assertEqualsWithDelta( 100.0, $this->raw(), 0.001 );
+		$this->assertSame( $first, (int) wc_get_order( $order->get_id() )->get_transaction_id() );
+	}
+
+	/**
+	 * Audit F2 with the site clock away from UTC: the row's date is local, the refund's is not.
+	 */
+	public function test_refund_from_an_older_version_counts_in_any_time_zone() {
+		foreach ( array( 'Pacific/Auckland', 'America/Los_Angeles' ) as $zone ) {
+			update_option( 'timezone_string', $zone );
+			$order = $this->full_payment( 'INR', 'EUR', 8300.0, 100.0, true );
+			$this->refund( $order, 8300.0 );
+			$this->age_refunded_payment( (int) $order->get_transaction_id(), false );
+			wc_get_order( $order->get_id() )->update_status( 'pending' );
+			wc_get_order( $order->get_id() )->payment_complete();
+			$this->assertEqualsWithDelta( 100.0, $this->raw(), 0.001, $zone );
+			woo_wallet()->wallet->credit( $this->user_id, 100, 'reset', array( 'currency' => 'USD' ) );
+		}
+	}
+
+	/**
+	 * Audit F3: a refund of this payment is running: the wallet is not charged, the customer
+	 * can try again. A first payment does not need the refund lock.
+	 */
+	public function test_paying_again_waits_for_a_running_refund() {
+		$order = $this->full_payment( 'EUR', 'USD', 100.0, 108.0, true );
+		$this->refund( $order, 100.0 );
+		wc_get_order( $order->get_id() )->update_status( 'pending' );
+		$other = new mysqli( DB_HOST, DB_USER, DB_PASSWORD, DB_NAME );
+		$other->query( "SELECT GET_LOCK('woo_wallet_order_refund_" . $order->get_id() . "', 0)" );
+		add_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+		wc_get_order( $order->get_id() )->payment_complete();
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+		$this->assertFalse( wc_get_order( $order->get_id() )->is_paid() );
+		$other->close();
+		wc_get_order( $order->get_id() )->payment_complete();
+		remove_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+		$this->assertEqualsWithDelta( 92.0, $this->raw(), 0.001 );
+		$this->assertSame( '1', (string) $GLOBALS['wpdb']->get_var( "SELECT IS_FREE_LOCK('woo_wallet_order_refund_" . $order->get_id() . "')" ) ); // phpcs:ignore WordPress.DB
+	}
+
+	/**
+	 * Audit F8: a ledger with 8 decimals.
+	 */
+	public function test_reopened_order_is_charged_again_on_a_ledger_with_many_decimals() {
+		$eight = function () {
+			return 8;
+		};
+		add_filter( 'woo_wallet_ledger_decimals', $eight );
+		$order = $this->full_payment( 'EUR', 'USD', 100.0, 108.0, true );
+		$this->refund( $order, 100.0 );
+		wc_get_order( $order->get_id() )->update_status( 'pending' );
+		wc_get_order( $order->get_id() )->payment_complete();
+		remove_filter( 'woo_wallet_ledger_decimals', $eight );
+		$this->assertEqualsWithDelta( 92.0, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * WooCommerce refuses to refund the second payment while the old refund is there, so staff
+	 * are told. Orders paid once get no such note.
+	 */
+	public function test_paying_again_leaves_a_note_for_staff() {
+		$notes = function ( $order ) {
+			return implode( ' ', wp_list_pluck( wc_get_order_notes( array( 'order_id' => $order->get_id() ) ), 'content' ) );
+		};
+		$order = $this->full_payment( 'EUR', 'USD', 100.0, 108.0, true );
+		$this->assertStringNotContainsString( 'paid with the wallet again', $notes( $order ) );
+		$this->refund( $order, 100.0 );
+		wc_get_order( $order->get_id() )->update_status( 'pending' );
+		wc_get_order( $order->get_id() )->payment_complete();
+		$this->assertStringContainsString( 'paid with the wallet again', $notes( $order ) );
+		$this->assertWPError( wc_create_refund( array( 'order_id' => $order->get_id(), 'amount' => 100.0, 'refund_payment' => true ) ) );
+		$this->assertEqualsWithDelta( 92.0, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * Audit: on multisite the sites share the ledger and their order ids repeat. Paying again
+	 * here does not mark the payment of the same order id on another site as refunded.
+	 */
+	public function test_paying_again_leaves_the_payment_of_another_site_alone() {
+		global $wpdb;
+		$order = $this->full_payment( 'EUR', 'USD', 50.0, 54.0, true );
+		$first = (int) $order->get_transaction_id();
+		$other = woo_wallet()->wallet->debit( $this->user_id, 80, 'other site', array( 'currency' => 'USD' ) );
+		update_wallet_transaction_meta( $other, '_order_payment_order_id', $order->get_id(), $this->user_id );
+		$wpdb->update( "{$wpdb->base_prefix}woo_wallet_transactions", array( 'blog_id' => get_current_blog_id() + 1 ), array( 'transaction_id' => $other ) ); // phpcs:ignore WordPress.DB
+		$this->refund( $order, 50.0 );
+		$this->age_refunded_payment( $first, true );
+		wc_get_order( $order->get_id() )->update_status( 'pending' );
+		wc_get_order( $order->get_id() )->payment_complete();
+		$this->assertEqualsWithDelta( 66.0, $this->raw(), 0.001 );
+		$this->assertIsArray( get_wallet_transaction_meta( $first, '_order_payment_refunded' ) );
+		$this->assertFalse( get_wallet_transaction_meta( $other, '_order_payment_refunded' ) );
+	}
+
+	/**
 	 * Bulk delete through REST, as an admin.
 	 *
 	 * @param int[] $ids   transaction ids.

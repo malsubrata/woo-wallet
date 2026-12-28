@@ -414,7 +414,130 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				return false;
 			}
 			$owner = absint( get_wallet_transaction_meta( $row->transaction_id, '_order_payment_order_id', 0 ) );
-			return $owner ? $owner === $order->get_id() : (int) $row->user_id === $this->get_order_payer_id( $order );
+			if ( $owner ? $owner !== $order->get_id() : (int) $row->user_id !== $this->get_order_payer_id( $order ) ) {
+				return false;
+			}
+			// Refunded to the wallet in full, then reopened: the store holds nothing (1.7.7).
+			return ! $this->is_wallet_payment_returned( $order, $row );
+		}
+
+		/**
+		 * Did the wallet refunds of a full payment return all of it?
+		 *
+		 * Only what the wallet's own counters say. A manual refund, or one from before 1.7.5, does
+		 * not prove that the money went back, so such an order is not charged again.
+		 *
+		 * @since 1.7.7
+		 * @param WC_Order $order Order.
+		 * @param object   $row   Wallet payment row.
+		 * @return bool
+		 */
+		private function is_wallet_payment_returned( $order, $row ): bool {
+			$done = get_wallet_transaction_meta( $row->transaction_id, '_order_payment_refunded' );
+			if ( is_array( $done ) ) {
+				$returned = (float) $done['base'];
+			} else {
+				// Refunded before 1.7.7: only the order knows, and its counter may be of another
+				// payment (copied order, or paid again on 1.7.6). Count it only when refunds made
+				// after this payment explain it.
+				$owner_id = $this->get_payment_order_id( $order, $row );
+				$owner    = $owner_id === $order->get_id() ? $order : WOO_Wallet_Helper::get_order_for_update( $owner_id );
+				if ( ! $owner ) {
+					return false;
+				}
+				$paid_at  = strtotime( get_gmt_from_date( $row->date ) . ' UTC' ); // The row has the site's local time.
+				$refunded = 0.0;
+				foreach ( $owner->get_refunds() as $refund ) {
+					$created = $refund->get_date_created();
+					if ( $created && $created->getTimestamp() >= $paid_at ) {
+						$refunded += (float) $refund->get_amount();
+					}
+				}
+				if ( $refunded <= 0 || $refunded + 1e-6 < (float) $owner->get_meta( '_woo_wallet_refunded_order_total' ) ) {
+					return false;
+				}
+				$returned = (float) $owner->get_meta( '_woo_wallet_refunded_base_total' );
+			}
+			// Less than one ledger unit left cannot be refunded.
+			return $returned > 0 && floor( ( (float) $row->amount - $returned ) * pow( 10, WOO_Wallet_Helper::get_ledger_decimals() ) + 1e-6 ) <= 0;
+		}
+
+		/**
+		 * Name of the refund lock to hold while the wallet pays $order, or '' when it has no
+		 * earlier wallet payment that could be refunded meanwhile.
+		 *
+		 * @since 1.7.7
+		 * @param WC_Order $order Order.
+		 * @return string
+		 */
+		public function get_earlier_payment_refund_lock( $order ): string {
+			$row = $this->is_wallet_paid_order( $order ) ? get_wallet_transaction( absint( $order->get_transaction_id( 'edit' ) ) ) : null;
+			return $row && 'debit' === $row->type ? 'woo_wallet_order_refund_' . $this->get_payment_order_id( $order, $row ) : '';
+		}
+
+		/**
+		 * The wallet is about to pay an order again: close its earlier payments, and start the
+		 * refund counters on the order at zero for the new one.
+		 *
+		 * Call before the new debit, so that nothing here can throw after the money moved. The
+		 * record on the earlier payments is true whether or not the debit follows; the counters
+		 * are only changed on $order, not saved.
+		 *
+		 * @since 1.7.7
+		 * @param WC_Order $order Order.
+		 * @return bool Whether an earlier wallet payment of this order was refunded.
+		 */
+		public function close_earlier_wallet_payments( $order ): bool {
+			global $wpdb;
+			$done = array(
+				'base'  => (float) $order->get_meta( '_woo_wallet_refunded_base_total' ),
+				'order' => (float) $order->get_meta( '_woo_wallet_refunded_order_total' ),
+			);
+			$again = false;
+			$row   = $this->is_wallet_paid_order( $order ) ? get_wallet_transaction( absint( $order->get_transaction_id( 'edit' ) ) ) : null;
+			if ( $row && 'debit' === $row->type && $this->get_payment_order_id( $order, $row ) === $order->get_id() ) {
+				$again = $this->is_wallet_payment_returned( $order, $row );
+				// The order stops pointing at this debit: only the link still tells whose it was.
+				if ( ! get_wallet_transaction_meta( $row->transaction_id, '_order_payment_order_id', 0 ) ) {
+					update_wallet_transaction_meta( $row->transaction_id, '_order_payment_order_id', $order->get_id(), (int) $row->user_id );
+				}
+			}
+			if ( $done['base'] > 0 ) {
+				// Refunded before 1.7.7: only the order knows. Keep it on its payments, or deleting such
+				// a debit, or refunding a split order, would return it again. All of them: a failed
+				// card attempt may have replaced the transaction id on the order.
+				// Only this site's: on multisite the ledger is shared and order ids repeat.
+				$ids = $wpdb->get_col( $wpdb->prepare( "SELECT m.transaction_id FROM {$wpdb->base_prefix}woo_wallet_transaction_meta m INNER JOIN {$wpdb->base_prefix}woo_wallet_transactions t ON t.transaction_id = m.transaction_id WHERE m.meta_key = '_order_payment_order_id' AND m.meta_value = %s AND t.type = 'debit' AND t.blog_id = %d", (string) $order->get_id(), get_current_blog_id() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.SlowDBQuery.slow_db_query_meta_key
+				foreach ( $ids as $id ) {
+					$again = true;
+					if ( ! get_wallet_transaction_meta( $id, '_order_payment_refunded' ) ) {
+						update_wallet_transaction_meta( $id, '_order_payment_refunded', $done, (int) $order->get_customer_id() );
+					}
+				}
+			}
+			if ( $done['base'] > 0 || $order->get_refunds() ) {
+				$order->update_meta_data( '_woo_wallet_refunded_base_total', 0 );
+				$order->update_meta_data( '_woo_wallet_refunded_order_total', 0 );
+			}
+			return $again;
+		}
+
+		/**
+		 * Tell staff why WooCommerce may refuse to refund an order the wallet paid again.
+		 * Never throws: the money has moved.
+		 *
+		 * @since 1.7.7
+		 * @param WC_Order $order Order.
+		 * @return void
+		 */
+		public function note_paid_again( $order ): void {
+			try {
+				if ( (float) $order->get_total_refunded() > 0 ) {
+					$order->add_order_note( __( 'This order was paid with the wallet again after an earlier wallet payment was refunded. WooCommerce still counts the earlier refund, so it may refuse to refund this payment. To refund it, first delete the earlier refund from this order.', 'woo-wallet' ) );
+				}
+			} catch ( Throwable $e ) {
+				wc_get_logger()->error( sprintf( 'Order #%d: paid-again note not added (%s).', $order->get_id(), $e->getMessage() ), array( 'source' => 'woo-wallet' ) );
+			}
 		}
 
 		/**
@@ -2253,8 +2376,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				);
 
 				if ( $transaction_id ) {
-					/* translators: wallet amount */
-					$locked_order->add_order_note( sprintf( __( '%s paid through wallet', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $partial_payment_amount, $locked_order ) ) );
+					// Before the note, whose listeners may throw (1.7.7).
 					// Bind the ledger row to this order: order meta can be copied to other
 					// orders (subscription renewals, order duplicators), the row cannot.
 					update_wallet_transaction_meta( $transaction_id, '_partial_payment_order_id', $locked_order->get_id(), $locked_order->get_customer_id() );
@@ -2270,6 +2392,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 						$locked_order->delete_meta_data( '_woo_wallet_partial_payment_debit_failed' );
 						$locked_order->save();
 					}
+					/* translators: wallet amount */
+					$locked_order->add_order_note( sprintf( __( '%s paid through wallet', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $partial_payment_amount, $locked_order ) ) );
 					$debited = true;
 					do_action( 'woo_wallet_partial_payment_completed', $transaction_id, $locked_order );
 				} else {
@@ -2639,8 +2763,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					}
 					$locked_order->update_status( 'on-hold', __( 'The wallet amount on this order changed, but the earlier wallet payment could not be adjusted. Held for review.', 'woo-wallet' ) );
 				};
-				// The row is saved before woo_wallet_transaction_recorded listeners run, so an
-				// exception does not prove the reversal failed: record whether it was saved.
+				// credit() no longer lets a listener's exception out (1.7.7). Kept in case something
+				// else throws after the row is saved: record whether it was.
 				$recorded = 0;
 				$track    = function ( $id, $user_id ) use ( &$recorded, $debit ) {
 					if ( ! $recorded && (int) $user_id === (int) $debit->user_id ) {
@@ -4055,7 +4179,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 						$credit_id = false;
 					}
 				}
-			} catch ( Exception $e ) {
+			} catch ( Throwable $e ) {
 				$wpdb->query( 'ROLLBACK' ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
 				$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock2_name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
 				$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock1_name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
@@ -4069,14 +4193,12 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				return false;
 			}
 
-			update_user_meta( $from_user_id, $this->meta_key, $new_from_balance );
-			update_user_meta( $to_user_id, $this->meta_key, $new_to_balance );
-			clear_woo_wallet_cache( $from_user_id );
-			clear_woo_wallet_cache( $to_user_id );
+			$this->save_cached_balance( $from_user_id, $new_from_balance );
+			$this->save_cached_balance( $to_user_id, $new_to_balance );
 
-			do_action( 'woo_wallet_transaction_recorded', $debit_id, $from_user_id, $amount, 'debit' );
+			WOO_Wallet_Helper::announce_transaction( $debit_id, $from_user_id, $amount, 'debit' );
 			if ( $credit_id ) {
-				do_action( 'woo_wallet_transaction_recorded', $credit_id, $to_user_id, $credit_amount, 'credit' );
+				WOO_Wallet_Helper::announce_transaction( $credit_id, $to_user_id, $credit_amount, 'credit' );
 			}
 
 			return array(
@@ -4267,6 +4389,24 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		}
 
 		/**
+		 * Cache a balance after its ledger row is saved. Never throws: see
+		 * WOO_Wallet_Helper::announce_transaction().
+		 *
+		 * @since 1.7.7
+		 * @param int   $user_id User id.
+		 * @param float $balance Raw ledger balance.
+		 * @return void
+		 */
+		private function save_cached_balance( $user_id, $balance ): void {
+			try {
+				update_user_meta( $user_id, $this->meta_key, $balance );
+				clear_woo_wallet_cache( $user_id );
+			} catch ( Throwable $e ) {
+				wc_get_logger()->error( sprintf( 'Cached wallet balance of user #%d not updated: %s', $user_id, $e->getMessage() ), array( 'source' => 'woo-wallet' ) );
+			}
+		}
+
+		/**
 		 * Record wallet transactions.
 		 *
 		 * Mode-aware writer:
@@ -4410,12 +4550,16 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					)
 				) ) {
 					$transaction_id = $wpdb->insert_id;
+					// Saved from here on: nothing below may throw, or the caller loses the id (1.7.7).
 					if ( $parsed_args['for'] ) {
-						update_wallet_transaction_meta( $transaction_id, '_type', $parsed_args['for'], $parsed_args['user_id'] );
+						try {
+							update_wallet_transaction_meta( $transaction_id, '_type', $parsed_args['for'], $parsed_args['user_id'] );
+						} catch ( Throwable $e ) {
+							wc_get_logger()->error( sprintf( 'Type of transaction #%d not saved: %s', $transaction_id, $e->getMessage() ), array( 'source' => 'woo-wallet' ) );
+						}
 					}
-					update_user_meta( $this->user_id, $this->meta_key, $balance );
-					clear_woo_wallet_cache( $this->user_id );
-					do_action( 'woo_wallet_transaction_recorded', $transaction_id, $this->user_id, $stored_amount, $type );
+					$this->save_cached_balance( $this->user_id, $balance );
+					WOO_Wallet_Helper::announce_transaction( $transaction_id, $this->user_id, $stored_amount, $type );
 				} else {
 					return false;
 				}

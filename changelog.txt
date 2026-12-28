@@ -11,10 +11,13 @@
 * Fix - A wallet payment that was already refunded can no longer be deleted for a second return, including partial payments whose order is deleted after this update. Bulk delete in the REST API deletes nothing if the selection includes one.
 * Fix - Retrying a declined card keeps the wallet amount in more cases, and the block checkout stops if the total rose during the click.
 * Fix - Orders paid without the wallet amount their payment started with go on hold for review.
+* Fix - A wallet payment, top-up, cashback or refund is no longer recorded twice when another plugin fails right after the transaction is saved. The failure is written to the WooCommerce log (source: woo-wallet).
+* Fix - A wallet-paid order that was refunded to the wallet in full, reopened and paid with the wallet again is charged again. This includes payments completed by other plugins or the REST API. An order note tells you how to refund the new payment.
 * Tweak - Coupon cashback is a separate fee line on new orders on every store. Stores updated from a version before 1.6.1 see it for the first time: block checkout orders now show the full coupon discount, so discount and fee totals in reports change.
 * Tweak - When the wallet amount cannot be taken, checkout stops before the card is charged and the order stays payable.
 * Tweak - Developers: _wc_wallet_purchase_gateway_charge now holds a fixed charge in the order currency. Remove any code of yours that already converts the charge_amount_<gateway> setting.
 * Tweak - Developers: woo_wallet_partial_payment_debit_failed can fire on every retry, with the order still pending. woo_wallet_partial_payment_refund_amount receives the currency the wallet amount was paid in.
+* Tweak - Developers: exceptions thrown by woo_wallet_transaction_recorded listeners are logged and no longer reach the code that called credit(), debit() or transfer().
 
 = v1.7.6 (December 13, 2026) =
 * Security - Added checks that compare orders part-paid from the wallet with what the wallet actually paid. Props to Joost Grunwald for responsible disclosure.

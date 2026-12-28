@@ -1928,7 +1928,7 @@ if ( ! function_exists( 'woo_wallet_purge_user_transactions' ) ) {
 		// Fired outside the lock so third-party listeners can call back into the
 		// ledger without contending on a lock we no longer hold.
 		foreach ( $balancing_entries as list( $entry_id, $entry_net ) ) {
-			do_action( 'woo_wallet_transaction_recorded', $entry_id, $user_id, abs( $entry_net ), $entry_net > 0 ? 'credit' : 'debit' );
+			WOO_Wallet_Helper::announce_transaction( $entry_id, $user_id, abs( $entry_net ), $entry_net > 0 ? 'credit' : 'debit' );
 		}
 
 		/**
