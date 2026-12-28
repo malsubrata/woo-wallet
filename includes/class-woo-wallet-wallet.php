@@ -3414,7 +3414,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 * Tell staff a refund or cancel found the wallet payment locked by another request.
 		 *
 		 * Never "credit by hand": that request, or a later cancel or refund, may still return the
-		 * same money. The Refund button cannot return it twice.
+		 * same money. The Refund button and a cancel cannot return it twice.
 		 *
 		 * @since 1.7.7
 		 * @param int $order_id  Order id.
@@ -3429,12 +3429,30 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			if ( $refund_id && in_array( (string) $refund_id, array_map( 'strval', (array) $order->get_meta( '_woo_wallet_partial_refund_ids' ) ), true ) ) {
 				return;
 			}
+			if ( $this->get_partial_payment_unrefunded( $order )['gross'] <= 0 ) {
+				$this->note_unmatched_partial_payment( $order ); // Nothing a later cancel would return.
+				return;
+			}
+			$has_button = false; // The Refund button is drawn on the wallet line.
+			foreach ( $order->get_items( 'fee' ) as $item_id => $item ) {
+				$has_button = $has_button || is_partial_payment_order_item( $item_id, $item );
+			}
+			if ( $has_button ) {
+				$how = __( 'To return all that is left of the wallet payment now, use the Refund button next to it (shown to users who can manage WooCommerce).', 'woo-wallet' );
+			} elseif ( $order->has_status( 'cancelled' ) ) {
+				$how = __( 'This order has no wallet line, so there is no Refund button. To return what is left of the wallet payment, change the order status to Pending payment, then to Cancelled. This also takes back any cashback of this order.', 'woo-wallet' );
+			} elseif ( $order->has_status( 'refunded' ) ) {
+				$how = __( 'This order has no wallet line, so there is no Refund button. To return what is left of the wallet payment, change the order status to Cancelled. This also takes back any cashback of this order.', 'woo-wallet' );
+			} else {
+				$how = __( 'This order has no wallet line, so there is no Refund button. Do not cancel the order only for this share.', 'woo-wallet' );
+			}
 			WOO_Wallet_Helper::add_wallet_order_note(
 				$order,
-				$refund_id
+				( $refund_id
 					/* translators: %d: refund id */
-					? sprintf( __( 'The wallet share of refund #%d was not returned, because the wallet payment was busy. To return all that is left of the wallet payment, use the Refund button next to it. A later cancel, or a refund of the rest of the order, also returns it. Do not credit it by hand.', 'woo-wallet' ), $refund_id )
-					: __( 'The wallet payment was busy when this order was cancelled. If no later note says it was returned, use the Refund button next to the wallet payment. Do not credit it by hand.', 'woo-wallet' )
+					? sprintf( __( 'The wallet share of refund #%d was not returned, because the wallet payment was busy. A later cancel, or a refund of the rest of the order, returns it.', 'woo-wallet' ), $refund_id )
+					: __( 'The wallet payment was busy when this order was cancelled. A later note says if it was returned after all.', 'woo-wallet' )
+				) . ' ' . $how . ' ' . __( 'Do not credit it by hand.', 'woo-wallet' )
 			);
 		}
 

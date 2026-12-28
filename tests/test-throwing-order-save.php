@@ -669,4 +669,98 @@ class Test_Throwing_Order_Save extends WP_UnitTestCase {
 			$this->assertSame( '1', (string) $GLOBALS['wpdb']->get_var( $GLOBALS['wpdb']->prepare( 'SELECT IS_FREE_LOCK(%s)', "woo_wallet_{$lock}_partial_{$id}" ) ), $lock ); // phpcs:ignore WordPress.DB
 		}
 	}
+
+	/**
+	 * The busy note names a way that exists: the Refund button, or, when the wallet line (and
+	 * with it the button) is gone, a cancel. Following it returns the payment, once.
+	 *
+	 * @dataProvider cases
+	 *
+	 * @param string $class    Unused.
+	 * @param string $currency Order currency.
+	 * @param string $active   Active currency.
+	 * @param float  $amount   Amount worth 50 USD.
+	 */
+	public function test_busy_note_without_refund_button( $class, $currency, $active, $amount ) {
+		self::$active = $active;
+		foreach ( array( 'cancelled', 'refunded' ) as $case ) {
+			foreach ( array( true, false ) as $has_line ) {
+				$id = $this->order( $currency, 2 * $amount, 'bacs', $amount );
+				woo_wallet()->wallet->woocommerce_order_processed( wc_get_order( $id ) );
+				if ( ! $has_line ) {
+					$order = wc_get_order( $id );
+					$order->remove_order_items( 'fee' );
+					$order->save();
+				}
+				wp_cache_flush();
+				$other = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+				$other->get_var( $other->prepare( 'SELECT GET_LOCK(%s, 0)', 'woo_wallet_debit_partial_' . $id ) );
+				add_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+				if ( 'cancelled' === $case ) {
+					wc_get_order( $id )->update_status( 'cancelled' );
+				} else {
+					wc_create_refund( array( 'order_id' => $id, 'amount' => 2 * $amount ) );
+				}
+				remove_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+				$other->close();
+				$label = $case . ( $has_line ? ', line' : ', no line' );
+				$this->assertSame( $case, wc_get_order( $id )->get_status(), $label );
+				$this->assertEqualsWithDelta( 150.0, $this->raw(), 0.001, $label );
+				$text = implode( ' ', wp_list_pluck( wc_get_order_notes( array( 'order_id' => $id ) ), 'content' ) );
+				$this->assertStringContainsString( 'the wallet payment was busy', strtolower( $text ), $label );
+				$this->assertSame( $has_line, false !== strpos( $text, 'use the Refund button' ), $label );
+				$this->assertSame( ! $has_line && 'cancelled' === $case, false !== strpos( $text, 'then to Cancelled' ), $label );
+				$this->assertSame( ! $has_line && 'refunded' === $case, false !== strpos( $text, 'status to Cancelled' ), $label );
+
+				foreach ( array( 1, 2 ) as $i ) {
+					if ( 'cancelled' === wc_get_order( $id )->get_status() ) {
+						wc_get_order( $id )->update_status( 'pending' );
+					}
+					wc_get_order( $id )->update_status( 'cancelled' );
+					$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001, $label . ' ' . $i );
+				}
+			}
+		}
+	}
+
+	/**
+	 * Busy partial refund on an order the customer keeps, wallet line gone: the note does not
+	 * send staff to cancel it, and refunding the rest returns the whole wallet payment.
+	 * A marker with nothing behind it gets the "review" note, not a promise.
+	 */
+	public function test_busy_note_on_an_active_order() {
+		$busy = function ( $id, $refund_id ) {
+			$other = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+			$other->get_var( $other->prepare( 'SELECT GET_LOCK(%s, 0)', 'woo_wallet_debit_partial_' . $id ) );
+			add_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+			if ( $refund_id ) {
+				wc_create_refund( array( 'order_id' => $id, 'amount' => 4150.0 ) );
+			} else {
+				woo_wallet()->wallet->process_cancelled_order( $id );
+			}
+			remove_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+			$other->close();
+			return implode( ' ', wp_list_pluck( wc_get_order_notes( array( 'order_id' => $id ) ), 'content' ) );
+		};
+		$id = $this->order( 'INR', 8300.0, 'bacs', 4150.0 );
+		woo_wallet()->wallet->woocommerce_order_processed( wc_get_order( $id ) );
+		$order = wc_get_order( $id );
+		$order->remove_order_items( 'fee' );
+		$order->set_status( 'on-hold' );
+		$order->save();
+		$text = $busy( $id, 1 );
+		$this->assertStringContainsString( 'Do not cancel the order only for this share', $text );
+		$this->assertStringNotContainsString( 'to Cancelled', $text );
+		$this->assertEqualsWithDelta( 150.0, $this->raw(), 0.001 );
+		wc_create_refund( array( 'order_id' => $id, 'amount' => 4150.0 ) );
+		$this->assertSame( 'refunded', wc_get_order( $id )->get_status() );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001, 'The rest includes the share.' );
+
+		$id    = $this->order( 'INR', 8300.0, 'bacs' );
+		$order = wc_get_order( $id );
+		$order->update_meta_data( '_partial_pay_through_wallet_compleate', 999999999 );
+		$order->save();
+		$this->assertStringNotContainsString( 'was busy', $busy( $id, 0 ) );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+	}
 }
