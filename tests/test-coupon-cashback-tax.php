@@ -377,4 +377,178 @@ class Test_Coupon_Cashback_Tax extends WP_UnitTestCase {
 			$this->assert_credited( wc_get_order( $order->get_id() ), round( 10 / $rate, 2 ), $currency );
 		}
 	}
+
+	/**
+	 * WooCommerce refuses a coupon when an unpaid order is paid later: its charge goes with it. It
+	 * asked for 121 + 12.1. The charge of another cashback coupon stays.
+	 *
+	 * @dataProvider hooks
+	 *
+	 * @param string $hook checkout hook.
+	 */
+	public function test_removed_coupon_takes_its_charge_along( $hook ) {
+		$validate = new ReflectionMethod( Automattic\WooCommerce\StoreApi\Utilities\OrderController::class, 'validate_coupons' );
+		$validate->setAccessible( true );
+		foreach ( self::$rates as $currency => $rate ) {
+			foreach ( array( 1, 2 ) as $count ) {
+				self::$active = $currency;
+				$codes        = array_slice( array( $this->coupon( 'fixed_cart', 10 ), $this->coupon( 'fixed_cart', 20 ) ), 0, $count );
+				$order        = $this->checkout( $hook, 100, $codes );
+				$user_id      = $order->get_customer_id();
+				$this->assertEqualsWithDelta( 121.0, (float) $order->get_total(), 0.001 );
+				$coupon = new WC_Coupon( $codes[0] );
+				$coupon->set_email_restrictions( array( 'somebody@else.test' ) );
+				$coupon->save();
+				wp_cache_flush();
+				try {
+					$validate->invoke( new Automattic\WooCommerce\StoreApi\Utilities\OrderController(), $order, true );
+					$this->fail( 'WooCommerce refuses the coupon.' );
+				} catch ( Automattic\WooCommerce\StoreApi\Exceptions\RouteException $e ) {
+					$this->assertSame( 'woocommerce_rest_order_coupon_errors', $e->getErrorCode() );
+				}
+				$order = wc_get_order( $order->get_id() );
+				$left  = 2 === $count ? 24.2 : 0.0;
+				$this->assertSame( $user_id, $order->get_customer_id() );
+				$this->assertEqualsWithDelta( 121.0, (float) $order->get_total(), 0.011, "$currency, $count coupon(s)" );
+				$this->assertEqualsWithDelta( $left, $this->fee( $order ), 0.001 );
+				self::$active = 'USD';
+				$order->update_status( 'completed' );
+				$this->assertEqualsWithDelta( round( $left / $rate, 2 ), $this->raw( $order ), 0.011, "$currency, $count coupon(s) credited" );
+			}
+		}
+	}
+
+	/**
+	 * A completed guest order is linked to an account, by each of the ways of WooCommerce: only its
+	 * coupon cashback is credited, once.
+	 *
+	 * @testWith ["past orders"]
+	 *           ["order confirmation"]
+	 *
+	 * @param string $way How it is linked.
+	 */
+	public function test_completed_guest_order_is_credited_when_linked( $way ) {
+		$general = function () {
+			return 7.0;
+		};
+		add_filter( 'woo_wallet_form_order_cashback_amount', $general );
+		foreach ( self::$rates as $currency => $rate ) {
+			self::$active = $currency;
+			$order        = $this->guest_checkout( 'woocommerce_store_api_checkout_order_processed', $this->coupon( 'fixed_cart', 10 ) );
+			$order->set_billing_email( strtolower( $currency ) . '@example.test' );
+			$order->save();
+			$order->update_status( 'completed' );
+			$user_id      = self::factory()->user->create( array( 'user_email' => strtolower( $currency ) . '@example.test' ) );
+			self::$active = 'KWD' === $currency ? 'INR' : 'KWD';
+			if ( 'past orders' === $way ) {
+				$this->assertSame( 1, wc_update_new_customer_past_orders( $user_id ) );
+			} else {
+				$order->set_customer_id( $user_id );
+				$order->save();
+			}
+			$order = wc_get_order( $order->get_id() );
+			$this->assertSame( $user_id, $order->get_customer_id() );
+			$this->assertEqualsWithDelta( round( 12.1 / $rate, 2 ), $this->raw( $order ), 0.001, $currency );
+			$order->set_customer_id( 0 );
+			$order->save();
+			$order->set_customer_id( $user_id );
+			$order->save();
+			$this->assertEqualsWithDelta( round( 12.1 / $rate, 2 ), $this->raw( $order ), 0.001, "$currency, linked twice" );
+		}
+		remove_filter( 'woo_wallet_form_order_cashback_amount', $general );
+	}
+
+	/**
+	 * Nothing for a guest order that is not paid, cancelled, or whose coupon was not charged; only
+	 * the rest of a part-refunded one when the store takes cashback back on refunds.
+	 */
+	public function test_linked_guest_order_without_a_claim() {
+		$link = function ( $order ) {
+			$order = wc_get_order( $order->get_id() );
+			$order->set_customer_id( self::factory()->user->create() );
+			$order->save();
+			return $this->raw( $order );
+		};
+		foreach ( array( 'pending', 'cancelled' ) as $status ) {
+			$order = $this->guest_checkout( 'woocommerce_store_api_checkout_order_processed', $this->coupon( 'fixed_cart', 10 ) );
+			$order->update_status( $status );
+			$this->assertEqualsWithDelta( 0.0, $link( $order ), 0.001, $status );
+		}
+		$order = $this->guest_checkout( 'woocommerce_store_api_checkout_order_processed', $this->coupon( 'fixed_cart', 10 ) );
+		$order->remove_order_items( 'fee' );
+		$order->calculate_totals( false );
+		$order->update_status( 'completed' );
+		$this->assertEqualsWithDelta( 0.0, $link( $order ), 0.001, 'Not charged.' );
+
+		foreach ( array( 'no' => 12.1, 'on' => 6.05 ) as $clawback => $expected ) {
+			update_option( '_wallet_settings_credit', array_merge( get_option( '_wallet_settings_credit' ), array( 'cashback_clawback_on_refund' => $clawback ) ) );
+			$order = $this->guest_checkout( 'woocommerce_store_api_checkout_order_processed', $this->coupon( 'fixed_cart', 10 ) );
+			$order->update_status( 'completed' );
+			$this->assertNotWPError( wc_create_refund( array( 'order_id' => $order->get_id(), 'amount' => 60.5 ) ) );
+			$this->assertEqualsWithDelta( $expected, $link( $order ), 0.001, "Clawback $clawback" );
+			$this->assertNotWPError( wc_create_refund( array( 'order_id' => $order->get_id(), 'amount' => 60.5 ) ) );
+			$this->assertEqualsWithDelta( 'on' === $clawback ? 0.0 : 12.1, $this->raw( wc_get_order( $order->get_id() ) ), 0.001, "Clawback $clawback, refunded in full" );
+		}
+	}
+
+	/**
+	 * A guest is told that the coupon needs an account; a customer is not.
+	 */
+	public function test_guest_is_told_about_the_account() {
+		$this->checkout( 'woocommerce_store_api_checkout_order_processed', 100, array( $this->coupon( 'fixed_cart', 10 ) ) );
+		$notice = function () {
+			ob_start();
+			Woo_Wallet_Frontend::instance()->display_guest_coupon_notice();
+			return ob_get_clean();
+		};
+		$this->assertSame( '', $notice() );
+		wp_set_current_user( 0 );
+		$this->assertStringContainsString( 'full price', $notice() );
+		WC()->cart->remove_coupons();
+		WC()->cart->calculate_totals();
+		$this->assertSame( '', $notice() );
+	}
+
+	/**
+	 * The REST API takes all coupons off an order and puts them back: the charge comes back too, and
+	 * a coupon that staff add is not charged.
+	 */
+	public function test_coupon_put_back_is_charged_again() {
+		foreach ( self::$rates as $currency => $rate ) {
+			self::$active = $currency;
+			$code         = $this->coupon( 'fixed_cart', 10 );
+			$order        = $this->checkout( 'woocommerce_store_api_checkout_order_processed', 100, array( $code ) );
+			self::$active = 'KWD' === $currency ? 'INR' : 'KWD';
+			$order->payment_complete();
+			$order = wc_get_order( $order->get_id() );
+			$order->remove_coupon( $code );
+			$order = wc_get_order( $order->get_id() );
+			$this->assertEqualsWithDelta( 121.0, (float) $order->get_total(), 0.011, "$currency removed" );
+			$this->assertEqualsWithDelta( 0.0, $this->fee( $order ), 0.001 );
+			$order->apply_coupon( $code );
+			$order = wc_get_order( $order->get_id() );
+			$this->assertEqualsWithDelta( 121.0, (float) $order->get_total(), 0.011, "$currency put back" );
+			$this->assertEqualsWithDelta( 12.1, $this->fee( $order ), 0.001 );
+			$other = $this->coupon( 'fixed_cart', 20 );
+			$order->apply_coupon( $other );
+			$this->assertEqualsWithDelta( 12.1, $this->fee( wc_get_order( $order->get_id() ) ), 0.011, "$currency other coupon" );
+			$order = wc_get_order( $order->get_id() );
+			$order->remove_coupon( $other );
+			$order = wc_get_order( $order->get_id() );
+			$this->assertCount( 1, $order->get_fees() );
+			$this->assert_credited( $order, round( 12.1 / $rate, 2 ), $currency );
+		}
+	}
+
+	/**
+	 * The block cart tells guests about the account, customers not.
+	 */
+	public function test_block_cart_data_for_guests() {
+		$this->checkout( 'woocommerce_store_api_checkout_order_processed', 100, array( $this->coupon( 'fixed_cart', 10 ) ) );
+		foreach ( array( get_current_user_id() => false, 0 => true ) as $user_id => $expected ) {
+			wp_set_current_user( $user_id );
+			$data = json_decode( wp_json_encode( rest_do_request( new WP_REST_Request( 'GET', '/wc/store/v1/cart' ) )->get_data() ), true );
+			$this->assertSame( $expected, $data['extensions']['woo-wallet']['guest_cashback_coupon'] );
+		}
+	}
 }

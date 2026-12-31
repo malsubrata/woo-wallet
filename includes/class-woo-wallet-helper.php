@@ -528,6 +528,7 @@ class WOO_Wallet_Helper {
 			// Neither the coupon nor its charge was copied: the amount stored for it is not due.
 			$order->delete_meta_data( '_coupon_cashback_amount' );
 			$order->delete_meta_data( '_coupon_cashback_with_tax' );
+			$order->delete_meta_data( '_coupon_cashback_parked_codes' );
 		}
 		$order->update_meta_data( '_woo_wallet_records_order_id', $order->get_id() );
 		if ( $copied ) {
@@ -592,6 +593,27 @@ class WOO_Wallet_Helper {
 		$table = $hpos ? $wpdb->prefix . 'wc_orders_meta' : $wpdb->postmeta;
 		$id    = $hpos ? 'order_id' : 'post_id';
 		return array_map( 'intval', $wpdb->get_col( $wpdb->prepare( "SELECT DISTINCT {$id} FROM {$table} WHERE meta_key = %s AND meta_value = %s ORDER BY {$id} LIMIT 20", $key, $value ) ) ); // phpcs:ignore WordPress.DB, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+	}
+
+	/**
+	 * Add the fee line that charges an order for its cashback coupons. The caller calculates the totals.
+	 *
+	 * @since 1.7.7
+	 * @param WC_Order $order  Order.
+	 * @param float    $amount Coupon cashback, order currency.
+	 * @param string[] $codes  Its cashback coupons.
+	 * @return void
+	 */
+	public static function add_coupon_cashback_charge( $order, float $amount, array $codes ): void {
+		$fee = new WC_Order_Item_Fee();
+		$fee->set_name( __( 'Wallet Cashback (coupon)', 'woo-wallet' ) );
+		$fee->set_amount( $amount );
+		$fee->set_total( $amount );
+		$fee->set_tax_class( '' );
+		$fee->set_tax_status( 'none' );
+		$fee->update_meta_data( '_wc_wallet_cashback_fee', '1' );
+		$fee->update_meta_data( '_wc_wallet_cashback_codes', $codes );
+		$order->add_item( $fee );
 	}
 
 	/**

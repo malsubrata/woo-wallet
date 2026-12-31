@@ -6,7 +6,7 @@ import { ExperimentalDiscountsMeta } from '@woocommerce/blocks-checkout';
 import { getSetting } from '@woocommerce/settings';
 import { __, sprintf } from '@wordpress/i18n';
 import { decodeEntities } from '@wordpress/html-entities';
-import { useState } from '@wordpress/element';
+import { createInterpolateElement, useState } from '@wordpress/element';
 import {
 	ValidatedTextInput,
 	Panel,
@@ -20,6 +20,33 @@ import './style.scss';
 
 const { extensionCartUpdate } = window.wc.blocksCheckout;
 const settings = getSetting( 'partial-payment_data' );
+
+/**
+ * Tells a guest that the cashback of a coupon needs an account.
+ *
+ * @param {Object} props            Props that the slot passes to its fills.
+ * @param {Object} props.extensions Extension data of the cart.
+ */
+const GuestCouponNotice = ( { extensions } ) => (
+	<div role="status">
+		{ extensions?.[ 'woo-wallet' ]?.guest_cashback_coupon && (
+			<p className="woo-wallet-guest-coupon-notice">
+				{ createInterpolateElement(
+					__(
+						'You pay the full price now and get the coupon discount as wallet cashback. <a>Log in</a> or create an account to receive it.',
+						'woo-wallet'
+					),
+					{
+						a: (
+							// eslint-disable-next-line jsx-a11y/anchor-has-content
+							<a href={ settings.login_url } />
+						),
+					}
+				) }
+			</p>
+		) }
+	</div>
+);
 
 const render = () => {
 	const [ partialPaymentAmount, setPartialPaymentAmount ] =
@@ -70,6 +97,7 @@ const render = () => {
 
 	return (
 		<ExperimentalDiscountsMeta>
+			<GuestCouponNotice />
 			{ settings.active ? (
 				<Panel
 					className="wc-block-components-partial-payment-panel"

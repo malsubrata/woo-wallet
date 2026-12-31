@@ -521,4 +521,32 @@ class Test_Cashback_Reopen extends WP_UnitTestCase {
 		$this->status( $id, 'completed' );
 		$this->assertEqualsWithDelta( 10.0, $this->raw(), 0.01, 'Still once.' );
 	}
+
+	/**
+	 * Cashback lowered by Recalculate, then the order cancelled: the debit that lowered it cannot be
+	 * deleted either, or the reopened order gives more than its cashback.
+	 *
+	 * @dataProvider currencies
+	 *
+	 * @param string $currency Order currency.
+	 * @param string $active   Active currency at the reopen.
+	 * @param float  $ten      10 USD in the order currency.
+	 */
+	public function test_adjustment_debit_cannot_be_deleted_after_a_cancel( $currency, $active, $ten ) {
+		$this->general = $ten;
+		$id            = $this->order( $currency );
+		$this->status( $id, 'completed' );
+		$this->general = 0.7 * $ten;
+		woo_wallet()->cashback->calculate_cashback( false, $id, true ); // As Recalculate does.
+		$adjustment = woo_wallet()->wallet->adjust_cashback( wc_get_order( $id ), 0, '', $this->general );
+		$this->assertEqualsWithDelta( 7.0, $this->raw(), 0.01 );
+		self::$active = $active;
+		$this->status( $id, 'cancelled' );
+		$this->assertEqualsWithDelta( 0.0, $this->raw(), 0.01 );
+		foreach ( array( false, true ) as $hard ) {
+			$this->assertWPError( woo_wallet()->wallet->delete_transaction( $adjustment, $hard ) );
+		}
+		$this->status( $id, 'completed' );
+		$this->assertEqualsWithDelta( 7.0, $this->raw(), 0.01 );
+	}
 }

@@ -72,6 +72,8 @@ if ( ! class_exists( 'Woo_Wallet_Frontend' ) ) {
 				add_filter( 'woocommerce_available_variation', array( $this, 'woocommerce_available_variation' ), 10, 3 );
 			}
 
+			add_action( 'woocommerce_before_checkout_form', array( $this, 'display_guest_coupon_notice' ) ); // The cart shows the coupon message; the blocks: src/partial-payment.
+
 			add_action( 'woocommerce_checkout_order_processed', array( $this, 'checkout_order_processed' ), 30 );
 			add_action( 'woocommerce_store_api_checkout_order_processed', array( $this, 'checkout_order_processed' ), 30 );
 			add_action( 'woocommerce_store_api_checkout_update_order_meta', array( $this, 'keep_coupon_cashback_charge' ), 30 );
@@ -859,17 +861,20 @@ JS;
 		 */
 		private function charge_coupon_cashback( $order ) {
 			$_coupon_cashback_amount = 0;
+			$codes                   = array();
 			foreach ( WC()->cart->get_coupons() as $code => $coupon ) {
 				$coupon_id           = $coupon->get_id();
 				$_is_coupon_cashback = get_post_meta( $coupon_id, '_is_coupon_cashback', true );
 				if ( 'yes' === $_is_coupon_cashback ) { // Guests too (1.7.7): the order may be linked to an account later.
 					$_coupon_cashback_amount += WC()->cart->get_coupon_discount_amount( $code, WC()->cart->display_cart_ex_tax );
+					$codes[]                  = $coupon->get_code();
 				}
 			}
 			// A retried checkout reuses the order and keeps what the last attempt wrote (our fee line
 			// is not a cart fee, so WooCommerce sees no fee change). Drop it first: the line is
 			// replaced, never doubled, and goes away if the cashback coupon was swapped out.
 			$stale_fee = false;
+			$order->delete_meta_data( '_coupon_cashback_parked_codes' ); // The cart decides: see sync_coupon_cashback_charge().
 			foreach ( $order->get_fees() as $item_id => $item ) {
 				if ( $item->get_meta( '_wc_wallet_cashback_fee' ) ) {
 					$order->remove_item( $item_id );
@@ -895,14 +900,8 @@ JS;
 				// A fee line on every store (1.7.7), not a discount: it survives a recalculation of
 				// the order. Stores upgraded through 1.6.1 had the order total raised instead, and
 				// lost the charge whenever WooCommerce rebuilt the total from the lines.
-				$fee = new WC_Order_Item_Fee();
-				$fee->set_name( __( 'Wallet Cashback (coupon)', 'woo-wallet' ) );
-				$fee->set_amount( $_coupon_cashback_amount );
-				$fee->set_total( $_coupon_cashback_amount );
-				$fee->set_tax_class( '' );
-				$fee->set_tax_status( 'none' );
-				$fee->update_meta_data( '_wc_wallet_cashback_fee', '1' );
-				$order->add_item( $fee );
+				$codes = array_values( array_intersect( $codes, $order->get_coupon_codes() ) );
+				WOO_Wallet_Helper::add_coupon_cashback_charge( $order, (float) $_coupon_cashback_amount, $codes );
 				// Classic checkout already took the cart total, which holds the charge. Rebuilding it from
 				// the lines would drop what another plugin changed on that total only (a gift card).
 				// Block checkout always totals the lines, so it is rebuilt there.
@@ -1065,6 +1064,29 @@ JS;
 		}
 
 		/**
+		 * What a guest with a cashback coupon must know: the full price is due now.
+		 *
+		 * @since 1.7.7
+		 * @return string
+		 */
+		private function get_guest_coupon_message(): string {
+			/* translators: %s: login URL */
+			return sprintf( __( 'You pay the full price now and get the coupon discount as wallet cashback. <a href="%s">Log in</a> or create an account to receive it.', 'woo-wallet' ), esc_url( get_permalink( get_option( 'woocommerce_myaccount_page_id' ) ) ) );
+		}
+
+		/**
+		 * Tell a guest with a cashback coupon in the cart that an account is needed.
+		 *
+		 * @since 1.7.7
+		 * @return void
+		 */
+		public function display_guest_coupon_notice(): void {
+			if ( ! is_user_logged_in() && WC()->cart && get_woowallet_coupon_cashback_amount() > 0 ) {
+				wc_print_notice( $this->get_guest_coupon_message(), 'notice' );
+			}
+		}
+
+		/**
 		 * Update woocommerce coupon message.
 		 *
 		 * @param string $msg msg.
@@ -1076,7 +1098,7 @@ JS;
 			$coupon_id           = $coupon->get_id();
 			$_is_coupon_cashback = get_post_meta( $coupon_id, '_is_coupon_cashback', true );
 			if ( 'yes' === $_is_coupon_cashback && 200 === $msg_code ) {
-				$msg = __( 'Coupon code applied successfully as cashback.', 'woo-wallet' );
+				$msg = is_user_logged_in() ? __( 'Coupon code applied successfully as cashback.', 'woo-wallet' ) : $this->get_guest_coupon_message();
 			}
 			return $msg;
 		}

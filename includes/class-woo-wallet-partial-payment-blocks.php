@@ -106,6 +106,7 @@ class WOO_Wallet_Partial_Payment_Blocks implements IntegrationInterface {
 			'decimal_separator'      => wc_get_price_decimal_separator(),
 			'thousand_separator'     => wc_get_price_thousand_separator(),
 			'decimals'               => wc_get_price_decimals(),
+			'login_url'              => wc_get_page_permalink( 'myaccount' ),
 		);
 
 		return $data;

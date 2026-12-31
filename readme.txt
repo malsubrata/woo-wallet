@@ -158,12 +158,12 @@ Nothing is sent unless the administrator ticks the consent box (unticked by defa
 * Fix - Multisite: a payment for another site's order can only be deleted on that site.
 * Fix - Payments, top-ups, cashback and refunds are not repeated when another plugin fails while they are saved.
 * Fix - Retrying a declined card keeps the wallet amount. Orders paid without it go on hold.
-* Fix - Refunded orders paid with the wallet again are charged again, unless that refund was undone by deleting its credit. Raised totals go on hold.
-* Fix - The refund that completes an order returns all of the wallet share that is left.
+* Fix - Refunded orders paid with the wallet again are charged again, unless the refund credit was deleted. Raised totals go on hold.
+* Fix - The final refund returns all of the wallet share that is left.
 * Fix - Reopened orders no longer earn cashback twice, and cancelled orders earn none.
 * Fix - Duplicated orders no longer share the wallet records of the original. Completing a copy made before this update can take its wallet amount.
 * Fix - Coupon cashback includes tax where cart prices show it (new orders), so payouts can rise.
-* Fix - Coupon cashback is only paid if the order was charged for it. Block checkout now charges guests too, who get the cashback once the order is linked to an account.
+* Fix - Coupon cashback is only paid if the order was charged for it, and the charge goes when the coupon is removed. Guests now pay the full price on block checkout too, and get the cashback once the order is linked to an account.
 * Fix - Free order lines earn no product or category cashback, and small item prices are not rounded.
 * Fix - Fixed top-up gateway charges are converted to the order currency.
 * Fix - The displayed balance is rounded down, not up.
@@ -179,4 +179,4 @@ Nothing is sent unless the administrator ticks the consent box (unticked by defa
 == Upgrade Notice ==
 
 = 1.7.7 =
-Fixes wallet refunds on edited, split and multi-currency orders, and declined-card retries. Coupon cashback now includes tax where cart prices show it, so payouts can rise, and is a separate fee line on new orders. Test on staging first.
+Fixes cases where wallet money was returned twice or in the wrong amount. Coupon cashback payouts can rise where cart prices show tax. Guests with a cashback coupon now pay the full price on block checkout. Report totals can change; more orders may go on hold. Test on staging first.

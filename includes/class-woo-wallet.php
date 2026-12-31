@@ -225,6 +225,9 @@ final class Woo_Wallet {
 			add_action( 'woocommerce_order_status_' . $status, array( $this->wallet, 'wallet_cashback' ), 12 );
 		}
 
+		add_action( 'woocommerce_before_order_object_save', array( $this->wallet, 'credit_linked_guest_order' ) );
+		add_action( 'woocommerce_order_before_calculate_totals', array( $this->wallet, 'sync_coupon_cashback_charge' ), 10, 2 );
+
 		add_action( 'woocommerce_order_status_cancelled', array( $this->wallet, 'process_cancelled_order' ) );
 		add_action( 'woocommerce_before_delete_order', array( $this->wallet, 'keep_partial_payment_return' ) );
 		add_action( 'before_delete_post', array( $this->wallet, 'keep_partial_payment_return' ) );
@@ -549,6 +552,28 @@ final class Woo_Wallet {
 			function ( $integration_registry ) {
 				$integration_registry->register( new WOO_Wallet_Partial_Payment_Blocks() );
 			}
+		);
+
+		// A guest with a cashback coupon in the cart is told that it needs an account (1.7.7).
+		woocommerce_store_api_register_endpoint_data(
+			array(
+				'endpoint'        => 'cart',
+				'namespace'       => 'woo-wallet',
+				'schema_type'     => ARRAY_A,
+				'data_callback'   => function () {
+					return array( 'guest_cashback_coupon' => ! is_user_logged_in() && WC()->cart && get_woowallet_coupon_cashback_amount() > 0 );
+				},
+				'schema_callback' => function () {
+					return array(
+						'guest_cashback_coupon' => array(
+							'description' => __( 'A guest has a cashback coupon in the cart.', 'woo-wallet' ),
+							'type'        => 'boolean',
+							'context'     => array( 'view', 'edit' ),
+							'readonly'    => true,
+						),
+					);
+				},
+			)
 		);
 
 		woocommerce_store_api_register_update_callback(

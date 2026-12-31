@@ -1436,4 +1436,137 @@ class Test_Wallet_Refund_Fx extends WP_UnitTestCase {
 		$this->assertEqualsWithDelta( 0.0, $counter( 'a' ), 0.001 );
 		$this->assertEqualsWithDelta( 50.0, $counter( 'b' ), 0.001 );
 	}
+
+	/**
+	 * Pay with the wallet, refund in full; the refund's credit as an older version made it.
+	 *
+	 * @param string $reason Reason; '' for the default text.
+	 * @param bool   $old    From before 1.7.7: no link.
+	 * @return array{0: int, 1: int} Order id, credit id.
+	 */
+	private function refunded_payment( $reason, $old ) {
+		global $wpdb;
+		$start = $this->raw();
+		$order = new WC_Order();
+		$order->set_customer_id( $this->user_id );
+		$order->set_currency( 'INR' );
+		$order->set_payment_method( 'wallet' );
+		$order->set_total( 4150 );
+		$order->save();
+		$order->payment_complete();
+		$this->assertEqualsWithDelta( $start - 50.0, $this->raw(), 0.001 );
+		$this->assertNotWPError( wc_create_refund( array( 'order_id' => $order->get_id(), 'amount' => 4150, 'reason' => $reason, 'refund_payment' => true ) ) );
+		$this->assertEqualsWithDelta( $start, $this->raw(), 0.001 );
+		$credit = $this->last_credit();
+		if ( $old ) {
+			$this->age_refunded_payment( (int) wc_get_order( $order->get_id() )->get_transaction_id(), true );
+			$wpdb->delete( "{$wpdb->base_prefix}woo_wallet_transaction_meta", array( 'transaction_id' => $credit, 'meta_key' => '_order_payment_refund' ) ); // phpcs:ignore WordPress.DB
+		}
+		return array( $order->get_id(), $credit );
+	}
+
+	/**
+	 * A credit by hand with the text and amount of the refund: not taken for it when the refund has
+	 * its own credit; refused when nothing tells which is which.
+	 */
+	public function test_credit_by_hand_is_not_taken_for_the_refund() {
+		self::$active = 'EUR';
+		foreach ( array( false, true ) as $old ) {
+			list( $id ) = $this->refunded_payment( '', $old );
+			$start      = $this->raw();
+			$hand       = woo_wallet()->wallet->credit( $this->user_id, 50, 'Wallet refund #' . $id, array( 'currency' => 'USD' ) );
+			$result     = woo_wallet()->wallet->delete_transaction( $hand );
+			if ( $old ) {
+				$this->assertWPError( $result );
+				$this->assertSame( 'woo_wallet_refund_unclear', $result->get_error_code() );
+				$this->assertWPError( woo_wallet()->wallet->get_delete_refusal( $hand ) );
+			} else {
+				$this->assertTrue( $result );
+			}
+			$this->assertEqualsWithDelta( $old ? $start + 50 : $start, $this->raw(), 0.001 );
+			$this->assertEqualsWithDelta( 50.0, (float) wc_get_order( $id )->get_meta( '_woo_wallet_refunded_base_total' ), 0.001, 'Still refunded.' );
+			$this->assertWPError( woo_wallet()->wallet->delete_transaction( (int) wc_get_order( $id )->get_transaction_id() ) );
+		}
+	}
+
+	/**
+	 * Two orders refunded within seconds for the same reason and amount: the delete is refused.
+	 */
+	public function test_two_old_refunds_that_look_the_same_are_refused() {
+		self::$active = 'EUR';
+		$a            = $this->refunded_payment( 'Damaged', true );
+		$b            = $this->refunded_payment( 'Damaged', true );
+		$start        = $this->raw();
+		foreach ( array( $a, $b ) as $one ) {
+			$result = woo_wallet()->wallet->delete_transaction( $one[1] );
+			$this->assertWPError( $result );
+			$this->assertSame( 'woo_wallet_refund_unclear', $result->get_error_code() );
+		}
+		$this->assertEqualsWithDelta( $start, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * Staff edited the text of an old refund credit: its order is still found.
+	 */
+	public function test_edited_text_of_an_old_refund_credit() {
+		self::$active = 'EUR';
+		foreach ( array( '', 'Damaged' ) as $reason ) {
+			list( $id, $credit ) = $this->refunded_payment( $reason, true );
+			$start               = $this->raw();
+			foreach ( array( 'Checked by staff', 'Checked twice' ) as $text ) {
+				$this->assertTrue( woo_wallet()->wallet->update_transaction_details( $credit, $text ) );
+			}
+			$this->assertTrue( woo_wallet()->wallet->delete_transaction( $credit ) );
+			$this->assertEqualsWithDelta( 0.0, (float) wc_get_order( $id )->get_meta( '_woo_wallet_refunded_base_total' ), 0.001 );
+			wc_get_order( $id )->update_status( 'pending' );
+			wc_get_order( $id )->payment_complete();
+			$this->assertEqualsWithDelta( $start - 50.0, $this->raw(), 0.001, 'Charged once.' );
+		}
+	}
+
+	/**
+	 * The refund is counted before other plugins and emails run: a crash there cannot lose it.
+	 */
+	public function test_refund_is_counted_before_the_emails() {
+		self::$active = 'EUR';
+		$seen         = array();
+		$listen       = function ( $transaction_id, $user_id, $amount, $type ) use ( &$seen ) {
+			if ( 'credit' === $type ) {
+				$refund = get_wallet_transaction_meta( $transaction_id, '_order_payment_refund' );
+				$seen[] = get_wallet_transaction_meta( $refund['debit_id'], '_order_payment_refunded' )['base'];
+			}
+		};
+		add_action( 'woo_wallet_transaction_recorded', $listen, 1, 4 );
+		$this->refunded_payment( '', false );
+		remove_action( 'woo_wallet_transaction_recorded', $listen, 1 );
+		$this->assertEqualsWithDelta( array( 50.0 ), $seen, 0.001 );
+	}
+
+	/**
+	 * A payment split over two orders: one half refunded before 1.7.7, the other since. Deleting the
+	 * old credit still undoes the old refund, so the reopened half is not charged again.
+	 */
+	public function test_old_refund_credit_of_a_split_order() {
+		global $wpdb;
+		$order = $this->full_payment( 'INR', 'EUR', 8300.0, 100.0, true );
+		$debit = (int) $order->get_transaction_id();
+		$half  = new WC_Order();
+		$half->set_customer_id( $this->user_id );
+		$half->set_currency( 'INR' );
+		$half->set_payment_method( 'wallet' );
+		$half->set_transaction_id( (string) $debit );
+		$half->set_total( 3320 );
+		$half->set_status( 'processing' );
+		$half->save();
+		$order->set_total( 4980 );
+		$order->save();
+		$this->assertNotFalse( woo_wallet()->wallet->refund_order_to_wallet( wc_get_order( $order->get_id() ), 4980, 'Wallet refund #' . $order->get_id() ) );
+		$credit = $this->last_credit();
+		$wpdb->delete( "{$wpdb->base_prefix}woo_wallet_transaction_meta", array( 'transaction_id' => $credit, 'meta_key' => '_order_payment_refund' ) ); // phpcs:ignore WordPress.DB
+		$this->assertNotFalse( woo_wallet()->wallet->refund_order_to_wallet( wc_get_order( $half->get_id() ), 3320, 'Half' ) );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.01 );
+		$this->assertTrue( woo_wallet()->wallet->delete_transaction( $credit ) );
+		$this->assertEqualsWithDelta( 40.0, get_wallet_transaction_meta( $debit, '_order_payment_refunded' )['base'], 0.01 );
+		$this->assertEqualsWithDelta( 0.0, (float) wc_get_order( $order->get_id() )->get_meta( '_woo_wallet_refunded_base_total' ), 0.01 );
+	}
 }
