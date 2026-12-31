@@ -942,6 +942,7 @@ class Test_Partial_Payment_Currency_Change_Reversal extends WP_Ajax_UnitTestCase
 			}
 			$this->assertEqualsWithDelta( $after_debit, $this->raw(), 0.001, 'Row kept.' );
 		} finally {
+			$other->query( 'SELECT RELEASE_ALL_LOCKS()' ); // The server frees them some time after close().
 			$other->close();
 		}
 

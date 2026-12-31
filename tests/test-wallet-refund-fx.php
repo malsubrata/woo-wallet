@@ -652,6 +652,7 @@ class Test_Wallet_Refund_Fx extends WP_UnitTestCase {
 		wc_get_order( $order->get_id() )->payment_complete();
 		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
 		$this->assertFalse( wc_get_order( $order->get_id() )->is_paid() );
+		$other->query( 'SELECT RELEASE_ALL_LOCKS()' ); // The server frees them some time after close().
 		$other->close();
 		wc_get_order( $order->get_id() )->payment_complete();
 		remove_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );

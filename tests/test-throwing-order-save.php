@@ -663,6 +663,7 @@ class Test_Throwing_Order_Save extends WP_UnitTestCase {
 		$order->save();
 		woo_wallet()->wallet->process_cancelled_order( $id );
 		remove_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+		$other->query( 'SELECT RELEASE_ALL_LOCKS()' ); // The server frees them some time after close().
 		$other->close();
 		$this->assertCount( $notes, wc_get_order_notes( array( 'order_id' => $id ) ) );
 		foreach ( array( 'debit', 'refund' ) as $lock ) {
