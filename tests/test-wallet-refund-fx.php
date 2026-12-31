@@ -1160,4 +1160,280 @@ class Test_Wallet_Refund_Fx extends WP_UnitTestCase {
 		$this->assertCount( 1, wc_get_order( $order->get_id() )->get_refunds() );
 		$this->assertEqualsWithDelta( 135.2, $this->raw(), 0.001 );
 	}
+
+	/**
+	 * Id of the customer's newest live credit.
+	 *
+	 * @return int
+	 */
+	private function last_credit() {
+		global $wpdb;
+		return (int) $wpdb->get_var( $wpdb->prepare( "SELECT MAX(transaction_id) FROM {$wpdb->base_prefix}woo_wallet_transactions WHERE user_id=%d AND type='credit' AND deleted=0", $this->user_id ) ); // phpcs:ignore WordPress.DB
+	}
+
+	/**
+	 * Staff undo a refund by deleting its credit: the store holds the payment again, so the
+	 * reopened order is not charged a second time, and it can be refunded again.
+	 *
+	 * @dataProvider full_payments
+	 *
+	 * @param string $currency order currency.
+	 * @param string $active   active currency.
+	 * @param float  $total    order total.
+	 * @param float  $base     base debited.
+	 * @param bool   $linked   debit linked to its order.
+	 */
+	public function test_deleted_refund_credit_is_not_charged_again( $currency, $active, $total, $base, $linked ) {
+		foreach ( array( false, true ) as $hard ) {
+			$order = $this->full_payment( $currency, $active, $total, $base, $linked );
+			$debit = (int) $order->get_transaction_id();
+			$this->refund( $order, $total );
+			$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001, 'Refunded.' );
+			$this->assertTrue( woo_wallet()->wallet->delete_transaction( $this->last_credit(), $hard ) );
+			$this->assertEqualsWithDelta( 200.0 - $base, $this->raw(), 0.001, 'Undone.' );
+
+			$order = wc_get_order( $order->get_id() );
+			$order->update_status( 'pending' );
+			wc_get_order( $order->get_id() )->payment_complete();
+			$order = wc_get_order( $order->get_id() );
+			$this->assertSame( $debit, (int) $order->get_transaction_id() );
+			$this->assertEqualsWithDelta( 200.0 - $base, $this->raw(), 0.001, 'Not charged again.' );
+
+			foreach ( $order->get_refunds() as $refund ) {
+				$refund->delete( true );
+			}
+			wp_cache_flush();
+			$this->refund( wc_get_order( $order->get_id() ), $total );
+			$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001, 'Refunded once more.' );
+			$this->assertFalse( woo_wallet()->wallet->can_refund_to_wallet( wc_get_order( $order->get_id() ), $total ) );
+		}
+	}
+
+	/**
+	 * One of two partial refunds undone: only that part can be refunded again.
+	 */
+	public function test_one_deleted_refund_credit_of_two() {
+		$order = $this->full_payment( 'INR', 'EUR', 8300.0, 100.0, true );
+		$this->refund( $order, 2075 );
+		$first = $this->last_credit();
+		$this->refund( wc_get_order( $order->get_id() ), 4150 );
+		$this->assertEqualsWithDelta( 175.0, $this->raw(), 0.001 );
+		$this->assertTrue( woo_wallet()->wallet->delete_transaction( $first ) );
+		$this->assertTrue( woo_wallet()->wallet->delete_transaction( $first ) ); // Again: moves nothing.
+		$this->assertEqualsWithDelta( 150.0, $this->raw(), 0.001 );
+		$this->assertWPError( woo_wallet()->wallet->delete_transaction( (int) $order->get_transaction_id() ), 'Half is still refunded.' );
+		$this->assertIsInt( woo_wallet()->wallet->refund_order_to_wallet( wc_get_order( $order->get_id() ), 8300.0, 'rest' ) );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001, 'Never more than it paid.' );
+	}
+
+	/**
+	 * Both the refund's credit and the payment deleted, one after the other: nothing happened.
+	 */
+	public function test_payment_can_be_deleted_after_its_refund_credit() {
+		$order = $this->full_payment( 'EUR', 'USD', 100.0, 108.0, true );
+		$this->refund( $order, 100 );
+		$this->assertTrue( woo_wallet()->wallet->delete_transaction( $this->last_credit() ) );
+		$this->assertTrue( woo_wallet()->wallet->delete_transaction( (int) $order->get_transaction_id() ) );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * Paid again after the refund: deleting that refund's credit would charge two payments.
+	 */
+	public function test_refund_credit_of_an_order_paid_again_stays() {
+		$order = $this->full_payment( 'INR', 'EUR', 8300.0, 100.0, true );
+		$this->refund( $order, 8300 );
+		$credit = $this->last_credit();
+		wc_get_order( $order->get_id() )->update_status( 'pending' );
+		wc_get_order( $order->get_id() )->payment_complete();
+		$this->assertEqualsWithDelta( 100.0, $this->raw(), 0.001 );
+		$this->assertWPError( woo_wallet()->wallet->get_delete_refusal( $credit ) );
+		$this->assertWPError( woo_wallet()->wallet->delete_transaction( $credit ) );
+		$this->assertEqualsWithDelta( 100.0, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * While the order is being paid or refunded in another request, the credit is not deleted.
+	 */
+	public function test_delete_of_a_refund_credit_waits_for_nobody() {
+		$order = $this->full_payment( 'EUR', 'USD', 100.0, 108.0, true );
+		$this->refund( $order, 100 );
+		$other = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		$other->get_var( $other->prepare( 'SELECT GET_LOCK(%s, 0)', 'woo_wallet_order_refund_' . $order->get_id() ) );
+		$refused = woo_wallet()->wallet->delete_transaction( $this->last_credit() );
+		$other->query( 'SELECT RELEASE_ALL_LOCKS()' );
+		$other->close();
+		$this->assertWPError( $refused );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * The refund was made before 1.7.7: its credit has no link to the payment.
+	 *
+	 * @dataProvider full_payments
+	 *
+	 * @param string $currency order currency.
+	 * @param string $active   active currency.
+	 * @param float  $total    order total.
+	 * @param float  $base     base debited.
+	 * @param bool   $linked   debit linked to its order.
+	 */
+	public function test_deleted_refund_credit_from_an_older_version( $currency, $active, $total, $base, $linked ) {
+		global $wpdb;
+		$other = $this->full_payment( $currency, $active, $total, $base, $linked ); // Same amount, refunded too.
+		$this->refund( $other, $total );
+		foreach ( array( 'default text', 'reason', 'WooCommerce refund deleted', 'paid again' ) as $case ) {
+			$order  = $this->full_payment( $currency, $active, $total, $base, $linked );
+			$debit  = (int) $order->get_transaction_id();
+			$reason = 'reason' === $case ? 'Damaged' : '';
+			$this->assertNotWPError( wc_create_refund( array( 'order_id' => $order->get_id(), 'amount' => $total, 'reason' => $reason, 'refund_payment' => true ) ) );
+			$credit = $this->last_credit();
+			$this->age_refunded_payment( $debit, $linked );
+			$wpdb->delete( "{$wpdb->base_prefix}woo_wallet_transaction_meta", array( 'transaction_id' => $credit, 'meta_key' => '_order_payment_refund' ) ); // phpcs:ignore WordPress.DB
+			if ( 'WooCommerce refund deleted' === $case ) {
+				foreach ( wc_get_order( $order->get_id() )->get_refunds() as $refund ) {
+					$refund->delete( true );
+				}
+				wp_cache_flush();
+			}
+			if ( 'paid again' === $case ) {
+				wc_get_order( $order->get_id() )->update_status( 'pending' );
+				wc_get_order( $order->get_id() )->payment_complete();
+				$this->assertWPError( woo_wallet()->wallet->delete_transaction( $credit ), $case );
+			} else {
+				$this->assertTrue( woo_wallet()->wallet->delete_transaction( $credit ), $case );
+				wc_get_order( $order->get_id() )->update_status( 'pending' );
+				wc_get_order( $order->get_id() )->payment_complete();
+				$this->assertSame( $debit, (int) wc_get_order( $order->get_id() )->get_transaction_id(), $case );
+			}
+			$this->assertEqualsWithDelta( 200.0 - $base, $this->raw(), 0.001, "$case: charged once." );
+			woo_wallet()->wallet->credit( $this->user_id, $base, 'reset', array( 'currency' => 'USD' ) );
+		}
+		$this->assertEqualsWithDelta( $base, (float) wc_get_order( $other->get_id() )->get_meta( '_woo_wallet_refunded_base_total' ), 0.001, 'The other order is not touched.' );
+	}
+
+	/**
+	 * Refunded, then paid with a method that stores no transaction id (cash on delivery).
+	 */
+	public function test_refund_credit_of_an_order_paid_in_cash_stays() {
+		$order = $this->full_payment( 'EUR', 'USD', 100.0, 108.0, true );
+		$this->refund( $order, 100 );
+		$order = wc_get_order( $order->get_id() );
+		$order->set_payment_method( 'cod' );
+		$order->set_status( 'processing' );
+		$order->save();
+		$this->assertWPError( woo_wallet()->wallet->delete_transaction( $this->last_credit() ) );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * A delete while the refund's emails are sent (the user lock is free by then) is refused.
+	 */
+	public function test_refund_credit_is_linked_before_other_plugins_run() {
+		$linked = null;
+		$look   = function ( $id, $user_id, $amount, $type ) use ( &$linked ) {
+			$linked = 'credit' === $type ? get_wallet_transaction_meta( $id, '_order_payment_refund' ) : $linked;
+		};
+		$order  = $this->full_payment( 'EUR', 'USD', 100.0, 108.0, true );
+		add_action( 'woo_wallet_transaction_recorded', $look, 1, 4 );
+		$this->refund( $order, 100 );
+		remove_action( 'woo_wallet_transaction_recorded', $look, 1 );
+		$this->assertIsArray( $linked );
+	}
+
+	/**
+	 * Split order: both refunds undone, then made again. Each half gets its own share back.
+	 */
+	public function test_split_order_with_both_refund_credits_deleted() {
+		$order = $this->full_payment( 'INR', 'EUR', 8300.0, 100.0, true );
+		list( $order, $half ) = $this->split( $order, 8300 );
+		$w     = woo_wallet()->wallet;
+		$a     = $w->refund_order_to_wallet( wc_get_order( $order->get_id() ), 4150.0, 'a' );
+		$b     = $w->refund_order_to_wallet( wc_get_order( $half->get_id() ), 4150.0, 'b' );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+		$this->assertTrue( $w->delete_transaction( $b ) );
+		$this->assertTrue( $w->delete_transaction( $a ) );
+		$this->assertEqualsWithDelta( 100.0, $this->raw(), 0.001 );
+		$w->refund_order_to_wallet( wc_get_order( $half->get_id() ), 4150.0, 'b' );
+		$this->assertEqualsWithDelta( 150.0, $this->raw(), 0.001 );
+		$w->refund_order_to_wallet( wc_get_order( $order->get_id() ), 4150.0, 'a' );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+		$this->assertFalse( $w->refund_order_to_wallet( wc_get_order( $half->get_id() ), 1.0, 'more' ) );
+
+		// Undone in the order the refunds were made: the payment itself can be deleted then.
+		$this->assertTrue( $w->delete_transaction( $this->last_credit() ) );
+		$this->assertWPError( $w->delete_transaction( (int) $order->get_transaction_id() ) );
+		$this->assertTrue( $w->delete_transaction( $this->last_credit() ) );
+		$this->assertTrue( $w->delete_transaction( (int) $order->get_transaction_id() ) );
+		$this->assertEqualsWithDelta( 200.0, $this->raw(), 0.001 );
+	}
+
+	/**
+	 * Ledgers with 0, 3 and 8 decimals: thirds, all undone, leave nothing on the counters.
+	 */
+	public function test_deleted_refund_credits_on_other_decimals() {
+		foreach ( array( 0, 3, 8 ) as $places ) {
+			$decimals = function () use ( $places ) {
+				return $places;
+			};
+			update_option( 'woocommerce_price_num_decimals', $places );
+			add_filter( 'woo_wallet_ledger_decimals', $decimals );
+			$start = $this->raw();
+			$order = new WC_Order();
+			$order->set_customer_id( $this->user_id );
+			$order->set_currency( 'EUR' );
+			$order->set_payment_method( 'wallet' );
+			$order->set_total( 10 );
+			$order->save();
+			$order->payment_complete();
+			$paid = $this->raw();
+			$ids  = array();
+			foreach ( array( 3.33, 3.33, 3.34 ) as $part ) {
+				$ids[] = woo_wallet()->wallet->refund_order_to_wallet( wc_get_order( $order->get_id() ), $part, 'third' );
+			}
+			$this->assertEqualsWithDelta( $start, $this->raw(), 1e-7, "$places decimals" );
+			foreach ( array_filter( $ids ) as $id ) {
+				$this->assertTrue( woo_wallet()->wallet->delete_transaction( $id ) );
+			}
+			$this->assertEqualsWithDelta( $paid, $this->raw(), 1e-7 );
+			woo_wallet()->wallet->refund_order_to_wallet( wc_get_order( $order->get_id() ), 10.0, 'all' );
+			$this->assertEqualsWithDelta( $start, $this->raw(), 1e-7 );
+			remove_filter( 'woo_wallet_ledger_decimals', $decimals );
+		}
+	}
+
+	/**
+	 * Old credits: a credit by hand with the refund's text is not taken for it, and of two orders
+	 * refunded for the same reason and amount the right one is found.
+	 */
+	public function test_old_refund_credit_is_not_mixed_up() {
+		global $wpdb;
+		$orders = array();
+		foreach ( array( 'a', 'b' ) as $key ) {
+			$order = $this->full_payment( 'INR', 'EUR', 4150.0, 50.0, true );
+			$debit = (int) $order->get_transaction_id();
+			$this->assertNotWPError( wc_create_refund( array( 'order_id' => $order->get_id(), 'amount' => 4150, 'reason' => 'Damaged', 'refund_payment' => true ) ) );
+			$orders[ $key ] = array( $order->get_id(), $this->last_credit() );
+			$this->age_refunded_payment( $debit, true );
+			$wpdb->delete( "{$wpdb->base_prefix}woo_wallet_transaction_meta", array( 'transaction_id' => $this->last_credit(), 'meta_key' => '_order_payment_refund' ) ); // phpcs:ignore WordPress.DB
+		}
+		// Refund a, credit a 3 s later, refund b 2 s after that, credit b.
+		$now = time() - 100;
+		foreach ( array( 'a' => array( 0, 3 ), 'b' => array( 5, 8 ) ) as $key => $at ) {
+			$refund = wc_get_order( $orders[ $key ][0] )->get_refunds()[0];
+			$refund->set_date_created( $now + $at[0] );
+			$refund->save();
+			$wpdb->update( "{$wpdb->base_prefix}woo_wallet_transactions", array( 'date' => wp_date( 'Y-m-d H:i:s', $now + $at[1] ) ), array( 'transaction_id' => $orders[ $key ][1] ) ); // phpcs:ignore WordPress.DB
+		}
+		wp_cache_flush();
+		$counter = function ( $key ) use ( $orders ) {
+			return (float) wc_get_order( $orders[ $key ][0] )->get_meta( '_woo_wallet_refunded_base_total' );
+		};
+		$hand = woo_wallet()->wallet->credit( $this->user_id, 5, 'Wallet refund #' . $orders['a'][0], array( 'currency' => 'USD' ) );
+		$this->assertTrue( woo_wallet()->wallet->delete_transaction( $hand ) );
+		$this->assertEqualsWithDelta( 50.0, $counter( 'a' ), 0.001 );
+		$this->assertTrue( woo_wallet()->wallet->delete_transaction( $orders['a'][1] ) );
+		$this->assertEqualsWithDelta( 0.0, $counter( 'a' ), 0.001 );
+		$this->assertEqualsWithDelta( 50.0, $counter( 'b' ), 0.001 );
+	}
 }

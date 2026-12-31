@@ -276,4 +276,105 @@ class Test_Coupon_Cashback_Tax extends WP_UnitTestCase {
 		$this->assertSame( '', $order->get_meta( '_coupon_cashback_with_tax' ) );
 		$this->assertSame( '', $order->get_meta( '_coupon_cashback_amount' ) );
 	}
+
+	/**
+	 * Order placed by a guest.
+	 *
+	 * @param string $hook checkout hook.
+	 * @param string $code coupon.
+	 * @return WC_Order
+	 */
+	private function guest_checkout( $hook, $code ) {
+		$out = function () {
+			wp_set_current_user( 0 );
+		};
+		add_action( 'woocommerce_before_calculate_totals', $out );
+		$order = $this->checkout( $hook, 100, array( $code ) );
+		remove_action( 'woocommerce_before_calculate_totals', $out );
+		$this->assertSame( 0, $order->get_customer_id() );
+		return $order;
+	}
+
+	/**
+	 * A guest pays the coupon back like everybody else, and gets the cashback once the order is
+	 * linked to an account. The block checkout did not charge it, but the wallet credited it.
+	 *
+	 * @dataProvider hooks
+	 *
+	 * @param string $hook checkout hook.
+	 */
+	public function test_guest_order_linked_to_an_account( $hook ) {
+		foreach ( self::$rates as $currency => $rate ) {
+			self::$active = $currency;
+			$order        = $this->guest_checkout( $hook, $this->coupon( 'fixed_cart', 10 ) );
+			$this->assertEqualsWithDelta( 121.0, (float) $order->get_total(), 0.001, "$currency charged" );
+			$order->set_customer_id( self::factory()->user->create() );
+			$order->save();
+			self::$active = 'KWD' === $currency ? 'INR' : 'KWD';
+			$this->assert_credited( $order, round( 12.1 / $rate, 2 ), $currency );
+		}
+	}
+
+	/**
+	 * Guest, declined card, logs in, the block checkout rebuilds the order: still charged. Also
+	 * logged out and in again (a Cart-Token request without cookies).
+	 */
+	public function test_guest_logs_in_and_the_order_is_rebuilt() {
+		$controller = new Automattic\WooCommerce\StoreApi\Utilities\OrderController();
+		$order      = $this->guest_checkout( 'woocommerce_store_api_checkout_order_processed', $this->coupon( 'fixed_cart', 10 ) );
+		$user_id    = self::factory()->user->create( array( 'role' => 'customer' ) );
+		foreach ( array( $user_id, 0, $user_id ) as $current ) {
+			wp_set_current_user( $current );
+			$order = wc_get_order( $order->get_id() );
+			$controller->update_order_from_cart( $order );
+			do_action( 'woocommerce_store_api_checkout_update_order_meta', $order );
+			$order->save();
+			$this->assertEqualsWithDelta( 121.0, (float) wc_get_order( $order->get_id() )->get_total(), 0.001 );
+		}
+		$order = wc_get_order( $order->get_id() );
+		$this->assertSame( $user_id, $order->get_customer_id() );
+		$this->assert_credited( $order, 12.1, 'rebuilt' );
+	}
+
+	/**
+	 * Placed before the update, or in wp-admin: the coupon was only a discount, so no cashback.
+	 *
+	 * @testWith ["no"]
+	 *           ["yes"]
+	 *
+	 * @param string $legacy store upgraded through 1.6.1.
+	 */
+	public function test_uncharged_coupon_is_not_credited( $legacy ) {
+		$this->legacy( $legacy );
+		foreach ( self::$rates as $currency => $rate ) {
+			self::$active = $currency;
+			$order        = $this->checkout( 'woocommerce_store_api_checkout_order_processed', 100, array( $this->coupon( 'fixed_cart', 10 ) ) );
+			foreach ( $order->get_fees() as $id => $fee ) {
+				$order->remove_item( $id );
+			}
+			$order->calculate_totals( false );
+			$this->assertEqualsWithDelta( 108.9, (float) $order->get_total(), 0.001 );
+			// Also with the amount still stored: a rebuild on 1.7.6 dropped only the fee.
+			$this->assert_credited( wc_get_order( $order->get_id() ), 0.0, $currency );
+		}
+	}
+
+	/**
+	 * Classic guest order from before the update, linked later: charged in the total, no fee line.
+	 */
+	public function test_charge_in_the_total_only_is_credited() {
+		foreach ( self::$rates as $currency => $rate ) {
+			self::$active = $currency;
+			$order        = $this->checkout( 'woocommerce_checkout_order_processed', 100, array( $this->coupon( 'fixed_cart', 10 ) ) );
+			$total        = $order->get_total();
+			foreach ( $order->get_fees() as $id => $fee ) {
+				$order->remove_item( $id );
+			}
+			$order->delete_meta_data( '_coupon_cashback_amount' );
+			$order->delete_meta_data( '_coupon_cashback_with_tax' );
+			$order->set_total( $total );
+			$order->save();
+			$this->assert_credited( wc_get_order( $order->get_id() ), round( 10 / $rate, 2 ), $currency );
+		}
+	}
 }

@@ -851,7 +851,7 @@ JS;
 
 		/**
 		 * Charge the cart's cashback coupons back on its order: the customer pays the full price
-		 * and gets the discount as cashback.
+		 * and gets the discount as cashback. A guest gets it once the order is linked to an account.
 		 *
 		 * @param WC_Order $order Order of the session cart.
 		 * @return void
@@ -862,7 +862,7 @@ JS;
 			foreach ( WC()->cart->get_coupons() as $code => $coupon ) {
 				$coupon_id           = $coupon->get_id();
 				$_is_coupon_cashback = get_post_meta( $coupon_id, '_is_coupon_cashback', true );
-				if ( 'yes' === $_is_coupon_cashback && is_user_logged_in() ) {
+				if ( 'yes' === $_is_coupon_cashback ) { // Guests too (1.7.7): the order may be linked to an account later.
 					$_coupon_cashback_amount += WC()->cart->get_coupon_discount_amount( $code, WC()->cart->display_cart_ex_tax );
 				}
 			}

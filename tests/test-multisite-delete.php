@@ -165,4 +165,31 @@ class Test_Multisite_Delete extends WP_UnitTestCase {
 		$this->assertSame( '', wc_get_order( $order->get_id() )->get_meta( '_woo_wallet_payment_debit_deleted' ) );
 		$this->assertSame( '', wc_get_order( $order->get_id() )->get_meta( '_woo_wallet_partial_debit_deleted' ) );
 	}
+
+	/**
+	 * The credit of a refund, and the debit that took back a cancelled order's cashback, belong
+	 * to an order too. Once the site is gone they can be deleted, and the order here is not touched.
+	 */
+	public function test_refund_credit_and_cashback_debit_of_another_site() {
+		global $wpdb;
+		$order = $this->local_order();
+		$order->update_meta_data( '_woo_wallet_refunded_base_total', 80 );
+		$order->save();
+		$debit  = $this->debit_on( $this->other_site, 'purchase', 'x', array( '_order_payment_order_id' => $order->get_id(), '_order_payment_refunded' => array( 'base' => 80, 'order' => 80 ) ) );
+		$credit = (int) woo_wallet()->wallet->credit( $this->user_id, 80, 'refund' );
+		$wpdb->update( "{$wpdb->base_prefix}woo_wallet_transactions", array( 'blog_id' => $this->other_site ), array( 'transaction_id' => $credit ) ); // phpcs:ignore WordPress.DB
+		update_wallet_transaction_meta( $credit, '_order_payment_refund', array( 'debit_id' => $debit, 'payment_order_id' => $order->get_id(), 'order_id' => $order->get_id(), 'base' => 80, 'order' => 80 ), $this->user_id );
+		$clawback = $this->debit_on( $this->other_site, 'refund', 'x', array( '_cashback_cancel_order' => array( 'order_id' => $order->get_id(), 'credits' => array( $credit ) ) ) );
+		foreach ( array( $credit, $clawback ) as $id ) {
+			$this->assertSame( 'woo_wallet_other_site', woo_wallet()->wallet->get_delete_refusal( $id )->get_error_code() );
+			$this->assertWPError( woo_wallet()->wallet->delete_transaction( $id ) );
+		}
+		wp_delete_site( $this->other_site );
+		foreach ( array( $credit, $clawback ) as $id ) {
+			$this->assertTrue( woo_wallet()->wallet->delete_transaction( $id ) );
+		}
+		$this->assertEqualsWithDelta( 920.0, $this->raw(), 0.001 );
+		$this->assertEquals( 80, wc_get_order( $order->get_id() )->get_meta( '_woo_wallet_refunded_base_total' ) );
+		$this->assertEquals( 0, get_wallet_transaction_meta( $debit, '_order_payment_refunded' )['base'] );
+	}
 }

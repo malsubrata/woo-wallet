@@ -486,4 +486,39 @@ class Test_Cashback_Reopen extends WP_UnitTestCase {
 		$other->close();
 		$this->assertStringContainsString( 'cashback of this order was busy', implode( ' ', wp_list_pluck( wc_get_order_notes( array( 'order_id' => $id ) ), 'content' ) ) );
 	}
+
+	/**
+	 * The debit that took back the cashback of a cancelled order cannot be deleted: a reopen
+	 * credits the cashback again, so the customer had it twice.
+	 *
+	 * @dataProvider currencies
+	 *
+	 * @param string $currency Order currency.
+	 * @param string $active   Active currency at the reopen.
+	 * @param float  $ten      10 USD in the order currency.
+	 */
+	public function test_cancel_debit_cannot_be_deleted( $currency, $active, $ten ) {
+		global $wpdb;
+		$this->general = $ten;
+		$id            = $this->order( $currency );
+		$this->status( $id, 'completed' );
+		$this->assertEqualsWithDelta( 10.0, $this->raw(), 0.01 );
+		self::$active = $active;
+		$this->status( $id, 'cancelled' );
+		$this->assertEqualsWithDelta( 0.0, $this->raw(), 0.01 );
+		$debit = (int) $wpdb->get_var( $wpdb->prepare( "SELECT MAX(transaction_id) FROM {$wpdb->base_prefix}woo_wallet_transactions WHERE user_id=%d AND type='debit'", $this->user_id ) ); // phpcs:ignore WordPress.DB
+		$this->assertWPError( woo_wallet()->wallet->get_delete_refusal( $debit ) );
+		$this->assertWPError( woo_wallet()->wallet->delete_transaction( $debit ) );
+		$this->status( $id, 'completed' );
+		$this->assertEqualsWithDelta( 10.0, $this->raw(), 0.01, 'Once.' );
+
+		// Both rows of a cancelled order can go: the credit first, then the debit.
+		$this->status( $id, 'cancelled' );
+		$rows = $wpdb->get_col( $wpdb->prepare( "SELECT transaction_id FROM {$wpdb->base_prefix}woo_wallet_transactions WHERE user_id=%d ORDER BY transaction_id DESC LIMIT 2", $this->user_id ) ); // phpcs:ignore WordPress.DB
+		$this->assertTrue( woo_wallet()->wallet->delete_transaction( $rows[1] ) );
+		$this->assertTrue( woo_wallet()->wallet->delete_transaction( $rows[0] ) );
+		$this->assertEqualsWithDelta( 0.0, $this->raw(), 0.01 );
+		$this->status( $id, 'completed' );
+		$this->assertEqualsWithDelta( 10.0, $this->raw(), 0.01, 'Still once.' );
+	}
 }

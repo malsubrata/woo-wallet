@@ -594,6 +594,21 @@ class WOO_Wallet_Helper {
 		return array_map( 'intval', $wpdb->get_col( $wpdb->prepare( "SELECT DISTINCT {$id} FROM {$table} WHERE meta_key = %s AND meta_value = %s ORDER BY {$id} LIMIT 20", $key, $value ) ) ); // phpcs:ignore WordPress.DB, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 	}
 
+	/**
+	 * Orders of a customer with a counter of wallet refunds, also when it is 0 again.
+	 *
+	 * @since 1.7.7
+	 * @param int $user_id Customer.
+	 * @return int[] Order ids.
+	 */
+	public static function get_wallet_refunded_order_ids( int $user_id ): array {
+		global $wpdb;
+		$sql = \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled()
+			? "SELECT DISTINCT o.id FROM {$wpdb->prefix}wc_orders o INNER JOIN {$wpdb->prefix}wc_orders_meta m ON m.order_id = o.id AND m.meta_key = '_woo_wallet_refunded_base_total' WHERE o.customer_id = %d"
+			: "SELECT DISTINCT c.post_id FROM {$wpdb->postmeta} c INNER JOIN {$wpdb->postmeta} m ON m.post_id = c.post_id AND m.meta_key = '_woo_wallet_refunded_base_total' WHERE c.meta_key = '_customer_user' AND c.meta_value = %s";
+		return array_map( 'intval', $wpdb->get_col( $wpdb->prepare( $sql, $user_id ) ) ); // phpcs:ignore WordPress.DB
+	}
+
 
 	/**
 	 * Hold a select field to the values it actually offers.

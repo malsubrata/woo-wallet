@@ -612,6 +612,20 @@ class Test_Cashback_Multicurrency extends WP_UnitTestCase {
 	}
 
 	/**
+	 * The fee line with which the checkout charges a cashback coupon back.
+	 *
+	 * @param float $amount Order currency.
+	 * @return WC_Order_Item_Fee
+	 */
+	private function coupon_charge( $amount ) {
+		$fee = new WC_Order_Item_Fee();
+		$fee->set_total( $amount );
+		$fee->set_tax_status( 'none' );
+		$fee->update_meta_data( '_wc_wallet_cashback_fee', '1' );
+		return $fee;
+	}
+
+	/**
 	 * A cashback coupon, created once per code.
 	 *
 	 * @param string $code   Coupon code.
@@ -643,6 +657,7 @@ class Test_Cashback_Multicurrency extends WP_UnitTestCase {
 				$item->set_code( 'f2cashback' );
 				$item->set_discount( $ten_usd );
 				$order->add_item( $item );
+				$order->add_item( $this->coupon_charge( $ten_usd ) );
 				$order->save();
 				if ( 5.0 === $expected ) {
 					add_filter( 'process_woo_wallet_coupon_cashback', '__return_false' );
@@ -866,6 +881,7 @@ class Test_Cashback_Multicurrency extends WP_UnitTestCase {
 					$item->set_code( 'n4cashback' );
 					$item->set_discount( $ten_usd );
 					$order->add_item( $item );
+					$order->add_item( $this->coupon_charge( $ten_usd ) );
 					if ( $stored ) {
 						$order->update_meta_data( '_coupon_cashback_amount', $ten_usd * $stored );
 					}

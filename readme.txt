@@ -158,17 +158,19 @@ Nothing is sent unless the administrator ticks the consent box (unticked by defa
 * Fix - Multisite: a payment for another site's order can only be deleted on that site.
 * Fix - Payments, top-ups, cashback and refunds are not repeated when another plugin fails while they are saved.
 * Fix - Retrying a declined card keeps the wallet amount. Orders paid without it go on hold.
-* Fix - Refunded orders paid with the wallet again are charged again. Raised totals go on hold.
+* Fix - Refunded orders paid with the wallet again are charged again, unless that refund was undone by deleting its credit. Raised totals go on hold.
+* Fix - The refund that completes an order returns all of the wallet share that is left.
 * Fix - Reopened orders no longer earn cashback twice, and cancelled orders earn none.
 * Fix - Duplicated orders no longer share the wallet records of the original. Completing a copy made before this update can take its wallet amount.
 * Fix - Coupon cashback includes tax where cart prices show it (new orders), so payouts can rise.
-* Fix - The coupon cashback charge is no longer lost on checkout retries.
+* Fix - Coupon cashback is only paid if the order was charged for it. Block checkout now charges guests too, who get the cashback once the order is linked to an account.
 * Fix - Free order lines earn no product or category cashback, and small item prices are not rounded.
 * Fix - Fixed top-up gateway charges are converted to the order currency.
-* Fix - The displayed balance is rounded down, so it is never more than can be spent.
+* Fix - The displayed balance is rounded down, not up.
 * Tweak - Coupon cashback is a separate fee line on new orders, so discount and fee totals in reports can change.
 * Tweak - Checkout stops before the card is charged when the wallet amount cannot be taken.
 * Tweak - Developers: _wc_wallet_purchase_gateway_charge is in the order currency. Remove your own conversion of charge_amount_<gateway>.
+* Tweak - Developers: a price of 0 passed to the product cashback functions now means free, not the product's own price.
 * Tweak - Developers: errors in woo_wallet_transaction_recorded listeners are logged, not thrown.
 * Tweak - Developers: woo_wallet_partial_payment_debit_failed can fire on every retry. woo_wallet_partial_payment_refund_amount receives the currency paid in.
 
