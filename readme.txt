@@ -152,34 +152,25 @@ Nothing is sent unless the administrator ticks the consent box (unticked by defa
 == Changelog ==
 
 = v1.7.7 (Unreleased) =
-* Fix - Refunds of wallet-paid orders return only the refunded amount when the order total was lowered or the order was split after payment. An order note tells you when part of the payment was not returned.
-* Fix - Refunding a top-up order whose total was lowered takes back only the refunded share. Applies to top-ups credited after this update.
-* Fix - Coupon cashback includes the tax charged at checkout on stores that show cart prices with tax. New orders only, so affected stores will pay out more cashback.
-* Fix - The coupon cashback amount stays in the order total when the block checkout is reloaded after a declined card, when a second coupon is refused, and when a new order is paid through the pay-for-order API.
-* Fix - Classic checkout with a cashback coupon charges the total shown when another plugin, such as a gift card, lowers the cart total.
-* Fix - A fixed top-up gateway charge is converted to the order currency.
-* Fix - Cancelling or refunding a part-paid order returns the wallet amount after the order currency was changed.
-* Fix - The refund that completes an order returns all of the wallet amount still left on it, even if earlier refunds returned none.
-* Fix - A wallet payment that was already refunded can no longer be deleted for a second return, including partial payments whose order is deleted after this update. Bulk delete in the REST API deletes nothing if the selection includes one.
-* Fix - Multisite: a wallet payment for an order on another site can only be deleted on that site.
-* Fix - Wallet amounts taken by versions before 1.7.6 are no longer returned twice when the transaction is deleted and its order is cancelled or refunded, if the transaction can still be matched to its order.
-* Fix - The displayed wallet balance is rounded down, so it is never more than the customer can spend.
-* Fix - Retrying a declined card keeps the wallet amount in more cases, and the block checkout stops if the total rose during the click.
-* Fix - Orders paid without the wallet amount their payment started with go on hold for review.
-* Fix - A wallet payment, top-up, cashback or refund is no longer recorded twice when another plugin fails while the transaction or its order is being saved. The failure is written to the WooCommerce log (source: woo-wallet).
-* Fix - Free order lines, such as gifts, no longer earn product or category cashback.
-* Fix - Product and category cashback on orders is calculated from the exact item price, not a rounded one.
-* Fix - Reopening a cancelled order no longer credits cashback the customer had already spent a second time.
-* Fix - Cashback is no longer credited to an order that is cancelled, refunded, failed or in the trash.
-* Fix - Reopening a cancelled order no longer credits again the cashback that its refunds had taken back.
-* Fix - A duplicated order no longer uses the wallet payment, top-up credit, cashback or refund records of the original order. It takes and earns its own. On stores that take the wallet amount after payment, completing a copy made before this update can now take its wallet amount.
-* Fix - A wallet-paid order whose total was raised goes on hold for review when it is paid with the wallet again.
-* Fix - A wallet-paid order that was refunded to the wallet in full, reopened and paid with the wallet again is charged again. This includes payments completed by other plugins or the REST API. An order note tells you how to refund the new payment.
-* Tweak - Coupon cashback is a separate fee line on new orders on every store. Stores updated from a version before 1.6.1 see it for the first time: block checkout orders now show the full coupon discount, so discount and fee totals in reports change.
-* Tweak - When the wallet amount cannot be taken, checkout stops before the card is charged and the order stays payable.
-* Tweak - Developers: _wc_wallet_purchase_gateway_charge now holds a fixed charge in the order currency. Remove any code of yours that already converts the charge_amount_<gateway> setting.
-* Tweak - Developers: woo_wallet_partial_payment_debit_failed can fire on every retry, with the order still pending. woo_wallet_partial_payment_refund_amount receives the currency the wallet amount was paid in.
-* Tweak - Developers: exceptions thrown by woo_wallet_transaction_recorded listeners are logged and no longer reach the code that called credit(), debit() or transfer().
+* Fix - Wallet refunds return the right amount after an order was edited, split or changed currency.
+* Fix - Refunding a top-up whose total was lowered takes back only the refunded share (new top-ups).
+* Fix - A wallet payment that was already refunded can no longer be deleted, which returned the money twice.
+* Fix - Multisite: a payment for another site's order can only be deleted on that site.
+* Fix - Payments, top-ups, cashback and refunds are not repeated when another plugin fails while they are saved.
+* Fix - Retrying a declined card keeps the wallet amount. Orders paid without it go on hold.
+* Fix - Refunded orders paid with the wallet again are charged again. Raised totals go on hold.
+* Fix - Reopened orders no longer earn cashback twice, and cancelled orders earn none.
+* Fix - Duplicated orders no longer share the wallet records of the original. Completing a copy made before this update can take its wallet amount.
+* Fix - Coupon cashback includes tax where cart prices show it (new orders), so payouts can rise.
+* Fix - The coupon cashback charge is no longer lost on checkout retries.
+* Fix - Free order lines earn no product or category cashback, and small item prices are not rounded.
+* Fix - Fixed top-up gateway charges are converted to the order currency.
+* Fix - The displayed balance is rounded down, so it is never more than can be spent.
+* Tweak - Coupon cashback is a separate fee line on new orders, so discount and fee totals in reports can change.
+* Tweak - Checkout stops before the card is charged when the wallet amount cannot be taken.
+* Tweak - Developers: _wc_wallet_purchase_gateway_charge is in the order currency. Remove your own conversion of charge_amount_<gateway>.
+* Tweak - Developers: errors in woo_wallet_transaction_recorded listeners are logged, not thrown.
+* Tweak - Developers: woo_wallet_partial_payment_debit_failed can fire on every retry. woo_wallet_partial_payment_refund_amount receives the currency paid in.
 
 [See changelog for all versions](https://raw.githubusercontent.com/malsubrata/woo-wallet/master/changelog.txt).
 
