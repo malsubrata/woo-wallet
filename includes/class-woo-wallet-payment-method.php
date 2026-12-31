@@ -211,13 +211,15 @@ if ( class_exists( 'WC_Payment_Gateway' ) ) {
 						'category' => 'purchase',
 						'currency' => $order->get_currency(),
 						'order_id' => $order->get_order_number(),
+						// The proof of payment: without it the next try charges the customer again.
+						'on_saved' => function ( $transaction_id ) use ( $order, $payer_id ) {
+							update_wallet_transaction_meta( $transaction_id, '_order_payment_order_id', $order->get_id(), $payer_id );
+							$order->set_transaction_id( $transaction_id );
+							WOO_Wallet_Helper::save_order_money_state( $order );
+						},
 					)
 				);
 				if ( $wallet_response ) {
-					// Saved before the action: a listener that throws must not lose the proof of payment.
-					$order->set_transaction_id( $wallet_response );
-					WOO_Wallet_Helper::save_order_money_state( $order );
-					update_wallet_transaction_meta( $wallet_response, '_order_payment_order_id', $order->get_id(), $payer_id );
 					if ( $paid_again ) {
 						woo_wallet()->wallet->note_paid_again( $order );
 					}

@@ -1757,14 +1757,16 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 						'category' => 'topup',
 						'currency' => $order->get_currency( 'edit' ),
 						'order_id' => $order->get_order_number(),
+						'on_saved' => function ( $transaction_id ) use ( $order ) {
+							WOO_Wallet_Helper::update_order_meta_data( $order, '_wc_wallet_purchase_credited', true, false );
+							// What a later refund is a share of, also once the order total was edited (1.7.7).
+							WOO_Wallet_Helper::update_order_meta_data( $order, '_wc_wallet_topup_paid_total', $order->get_total( 'edit' ), false );
+							WOO_Wallet_Helper::update_order_meta_data( $order, '_wallet_payment_transaction_id', $transaction_id, false );
+							WOO_Wallet_Helper::save_order_money_state( $order );
+						},
 					)
 				);
 				if ( $transaction_id ) {
-					WOO_Wallet_Helper::update_order_meta_data( $order, '_wc_wallet_purchase_credited', true, false );
-					// What a later refund is a share of, also once the order total was edited (1.7.7).
-					WOO_Wallet_Helper::update_order_meta_data( $order, '_wc_wallet_topup_paid_total', $order->get_total( 'edit' ), false );
-					WOO_Wallet_Helper::update_order_meta_data( $order, '_wallet_payment_transaction_id', $transaction_id, false );
-					WOO_Wallet_Helper::save_order_money_state( $order );
 					update_wallet_transaction_meta( $transaction_id, '_wc_wallet_purchase_gateway_charge', $charge_amount, $order->get_customer_id() );
 					do_action( 'woo_wallet_credit_purchase_completed', $transaction_id, $order );
 				}
@@ -2169,11 +2171,13 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 							'for'      => 'cashback',
 							'currency' => $order->get_currency( 'edit' ),
 							'order_id' => $order->get_order_number(),
+							'on_saved' => function ( $transaction_id ) use ( $order ) {
+								$this->append_cashback_transaction_id( $order, '_general_cashback_transaction_id', $transaction_id );
+							},
 						)
 					);
 					if ( $transaction_id ) {
 						$credited = true;
-						$this->append_cashback_transaction_id( $order, '_general_cashback_transaction_id', $transaction_id );
 
 						/**
 						 * Cashback expiry seam (R9).
@@ -2212,11 +2216,13 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 								'for'      => 'cashback',
 								'currency' => $order->get_currency( 'edit' ),
 								'order_id' => $order->get_order_number(),
+								'on_saved' => function ( $transaction_id ) use ( $order ) {
+									$this->append_cashback_transaction_id( $order, '_coupon_cashback_transaction_id', $transaction_id );
+								},
 							)
 						);
 						if ( $transaction_id ) {
 							$credited = true;
-							$this->append_cashback_transaction_id( $order, '_coupon_cashback_transaction_id', $transaction_id );
 
 							/** @see woo_wallet_cashback_expiry_timestamp above */
 							$expiry = apply_filters( 'woo_wallet_cashback_expiry_timestamp', null, $transaction_id, $order, 'coupon' );
@@ -2404,7 +2410,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			$back   = array_intersect( $parked, $on_order );
 			// Another coupon went, came or limits this one no more: the charge follows, until it is paid.
 			// Compared with the discount it was made for, so a charge that staff changed stays.
-			$paid     = $order->is_paid() || $order->get_date_paid();
+			// On hold: placed for this total, and a bank transfer or authorised card may have paid it.
+			$paid     = $order->is_paid() || $order->get_date_paid() || $order->has_status( 'on-hold' );
 			$made_for = $line && ! $paid ? $line->get_meta( '_wc_wallet_cashback_discount' ) : '';
 			$changed  = is_numeric( $made_for ) && abs( (float) $made_for - $this->compute_order_coupon_cashback( $order, $charged ) ) > 0.0001;
 			if ( ! $gone && ! $back && ! $changed ) {
@@ -3053,25 +3060,25 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 						'for'      => 'partial_payment',
 						'currency' => $locked_order->get_currency( 'edit' ),
 						'order_id' => $locked_order->get_order_number(),
+						'on_saved' => function ( $transaction_id ) use ( $locked_order ) {
+							// Bind the ledger row to this order: order meta can be copied to other
+							// orders (subscription renewals, order duplicators), the row cannot.
+							update_wallet_transaction_meta( $transaction_id, '_partial_payment_order_id', $locked_order->get_id(), $locked_order->get_customer_id() );
+							WOO_Wallet_Helper::update_order_meta_data( $locked_order, '_partial_pay_through_wallet_compleate', $transaction_id, false );
+							$locked_order->delete_meta_data( '_woo_wallet_partial_payment_debit_failed' );
+							// The base-currency amount actually debited, so refunds reverse the exact
+							// value without re-converting at a later (drifted) FX rate.
+							$base = $this->get_transaction_base_amount( $transaction_id );
+							if ( $base ) {
+								WOO_Wallet_Helper::update_order_meta_data( $locked_order, '_partial_payment_base_amount', $base['amount'], false );
+								WOO_Wallet_Helper::update_order_meta_data( $locked_order, '_partial_payment_base_currency', $base['currency'], false );
+							}
+							WOO_Wallet_Helper::save_order_money_state( $locked_order );
+						},
 					)
 				);
 
 				if ( $transaction_id ) {
-					// Before the note, whose listeners may throw (1.7.7).
-					// Bind the ledger row to this order: order meta can be copied to other
-					// orders (subscription renewals, order duplicators), the row cannot.
-					update_wallet_transaction_meta( $transaction_id, '_partial_payment_order_id', $locked_order->get_id(), $locked_order->get_customer_id() );
-					WOO_Wallet_Helper::update_order_meta_data( $locked_order, '_partial_pay_through_wallet_compleate', $transaction_id, false );
-					$locked_order->delete_meta_data( '_woo_wallet_partial_payment_debit_failed' );
-					WOO_Wallet_Helper::save_order_money_state( $locked_order );
-					// Capture the base-currency amount actually debited so refunds reverse
-					// the exact value without re-converting at a later (drifted) FX rate.
-					$base = $this->get_transaction_base_amount( $transaction_id );
-					if ( $base ) {
-						WOO_Wallet_Helper::update_order_meta_data( $locked_order, '_partial_payment_base_amount', $base['amount'], false );
-						WOO_Wallet_Helper::update_order_meta_data( $locked_order, '_partial_payment_base_currency', $base['currency'], false );
-						WOO_Wallet_Helper::save_order_money_state( $locked_order );
-					}
 					/* translators: wallet amount */
 					WOO_Wallet_Helper::add_wallet_order_note( $locked_order, sprintf( __( '%s paid through wallet', 'woo-wallet' ), WOO_Wallet_Helper::order_note_price( $partial_payment_amount, $locked_order ) ) );
 					$debited = true;
@@ -4824,6 +4831,11 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					'for'      => 'cashback_adjustment',
 					'currency' => $order->get_currency( 'edit' ),
 					'order_id' => $order->get_order_number(),
+					// Counted by get_total_order_cashback_amount(), so the order's cashback total
+					// (Recalculate, cancel/refund clawback) is net of every adjustment (1.7.6).
+					'on_saved' => function ( $transaction_id ) use ( $order ) {
+						$this->append_cashback_transaction_id( $order, '_cashback_adjustment_transaction_id', $transaction_id );
+					},
 				);
 
 				if ( $delta > 0 ) {
@@ -4831,13 +4843,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				} else {
 					$transaction_id = $this->debit( $customer_id, $amount, $note, $args );
 				}
-				if ( $transaction_id ) {
-					// Counted by get_total_order_cashback_amount(), so the order's cashback total
-					// (Recalculate, cancel/refund clawback) is net of every adjustment (1.7.6).
-					$this->append_cashback_transaction_id( $order, '_cashback_adjustment_transaction_id', $transaction_id );
-					if ( $delta > 0 ) {
-						$this->claw_back_if_cancelled( $order_id );
-					}
+				if ( $transaction_id && $delta > 0 ) {
+					$this->claw_back_if_cancelled( $order_id );
 				}
 			} finally {
 				$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
@@ -5268,16 +5275,20 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 * @param int    $amount amount.
 		 * @param string $type type.
 		 * @param string $details details.
-		 * @param array  $args args.
+		 * @param array  $args args. 'on_saved' (Closure, gets the transaction id): what stops the caller
+		 *                     from moving this money again. It runs right after the row is saved, inside
+		 *                     the user lock: PHP may be killed while the emails are sent (1.7.7).
 		 * @return boolean | transaction id
 		 */
 		private function recode_transaction( $amount, $type, $details, $args = null ) {
 			global $wpdb;
 
-			if ( ! $this->user_id ) {
+			// Kept: a listener that credits or debits somebody else changes $this->user_id (1.7.7).
+			$owner_id = $this->user_id;
+			if ( ! $owner_id ) {
 				return false;
 			}
-			if ( is_wallet_account_locked( $this->user_id ) ) {
+			if ( is_wallet_account_locked( $owner_id ) ) {
 				return false;
 			}
 			if ( ! is_finite( (float) $amount ) ) {
@@ -5286,12 +5297,17 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			if ( $amount < 0 ) {
 				$amount = 0;
 			}
+			// Not left in $args: filters get those. A Closure only, so that no request can name a function.
+			$on_saved = is_array( $args ) && isset( $args['on_saved'] ) && $args['on_saved'] instanceof Closure ? $args['on_saved'] : null;
+			if ( is_array( $args ) ) {
+				unset( $args['on_saved'] );
+			}
 
 			$mode   = $this->get_currency_mode();
 			$ledger = $this->to_ledger_amount( $amount, isset( $args['currency'] ) ? $args['currency'] : '' );
 			if ( ! $ledger['priceable'] ) {
 				if ( function_exists( 'wc_get_logger' ) ) {
-					wc_get_logger()->warning( sprintf( 'Wallet %s refused: no exchange rate from %s to the store currency (user %d).', $type, $ledger['incoming_currency'], $this->user_id ), array( 'source' => 'woo-wallet-currency' ) );
+					wc_get_logger()->warning( sprintf( 'Wallet %s refused: no exchange rate from %s to the store currency (user %d).', $type, $ledger['incoming_currency'], $owner_id ), array( 'source' => 'woo-wallet-currency' ) );
 				}
 				return false;
 			}
@@ -5305,8 +5321,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			// Acquire a per-user (per-currency in mode B) DB lock to serialize concurrent requests.
 			$lock_acquired = false;
 			$lock_suffix   = 'per_currency' === $mode ? '_' . $stored_currency : '';
-			$lock_name     = 'woo_wallet_lock_user_' . $this->user_id . $lock_suffix;
-			$lock_timeout  = apply_filters( 'woo_wallet_db_lock_timeout', 5, $this->user_id );
+			$lock_name     = 'woo_wallet_lock_user_' . $owner_id . $lock_suffix;
+			$lock_timeout  = apply_filters( 'woo_wallet_db_lock_timeout', 5, $owner_id );
 			$got_lock      = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $lock_name, $lock_timeout ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
 			if ( '1' !== $got_lock && 1 !== $got_lock ) {
 				return false;
@@ -5323,9 +5339,9 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				// race-free on both paths — same property documented at the top of transfer(). Keep this gate
 				// on the raw SUM regardless of where the hook fires.
 				if ( 'per_currency' === $mode ) {
-					$balance = (float) $wpdb->get_var( $wpdb->prepare( "SELECT COALESCE(SUM(CASE WHEN type='credit' THEN amount ELSE -amount END), 0) FROM {$wpdb->base_prefix}woo_wallet_transactions WHERE user_id=%d AND deleted=0 AND currency=%s", $this->user_id, $stored_currency ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+					$balance = (float) $wpdb->get_var( $wpdb->prepare( "SELECT COALESCE(SUM(CASE WHEN type='credit' THEN amount ELSE -amount END), 0) FROM {$wpdb->base_prefix}woo_wallet_transactions WHERE user_id=%d AND deleted=0 AND currency=%s", $owner_id, $stored_currency ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 				} else {
-					$balance = (float) $wpdb->get_var( $wpdb->prepare( "SELECT COALESCE(SUM(CASE WHEN type='credit' THEN amount ELSE -amount END), 0) FROM {$wpdb->base_prefix}woo_wallet_transactions WHERE user_id=%d AND deleted=0", $this->user_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+					$balance = (float) $wpdb->get_var( $wpdb->prepare( "SELECT COALESCE(SUM(CASE WHEN type='credit' THEN amount ELSE -amount END), 0) FROM {$wpdb->base_prefix}woo_wallet_transactions WHERE user_id=%d AND deleted=0", $owner_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 				}
 				if ( 'debit' === $type && apply_filters( 'woo_wallet_disallow_negative_transaction', ( $balance <= 0 || $stored_amount > $balance ), $stored_amount, $balance ) ) {
 					return false;
@@ -5337,7 +5353,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				}
 				$defaults = array(
 					'blog_id'           => get_current_blog_id(),
-					'user_id'           => $this->user_id,
+					'user_id'           => $owner_id,
 					'type'              => $type,
 					'category'          => '',
 					'amount'            => $stored_amount,
@@ -5358,7 +5374,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				$parsed_args['currency'] = $stored_currency;
 				$parsed_args['amount']   = $stored_amount;
 
-				$resolved                = $this->resolve_category_and_details( $parsed_args, $this->user_id, $stored_amount, $stored_currency, $parsed_args['details'] );
+				$resolved                = $this->resolve_category_and_details( $parsed_args, $owner_id, $stored_amount, $stored_currency, $parsed_args['details'] );
 				$parsed_args['category'] = $resolved['category'];
 				$parsed_args['details']  = $resolved['details'];
 
@@ -5386,6 +5402,15 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				) ) {
 					$transaction_id = $wpdb->insert_id;
 					// Saved from here on: nothing below may throw, or the caller loses the id (1.7.7).
+					// Cached first: what is saved next may make another plugin move wallet money.
+					$this->save_cached_balance( $owner_id, $balance );
+					if ( $on_saved ) {
+						try {
+							$on_saved( $transaction_id );
+						} catch ( Throwable $e ) {
+							wc_get_logger()->error( sprintf( 'Transaction #%d is saved, but not what its caller keeps about it: %s in %s:%d', $transaction_id, $e->getMessage(), $e->getFile(), $e->getLine() ), array( 'source' => 'woo-wallet' ) );
+						}
+					}
 					if ( $parsed_args['for'] ) {
 						try {
 							update_wallet_transaction_meta( $transaction_id, '_type', $parsed_args['for'], $parsed_args['user_id'] );
@@ -5393,8 +5418,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 							wc_get_logger()->error( sprintf( 'Type of transaction #%d not saved: %s', $transaction_id, $e->getMessage() ), array( 'source' => 'woo-wallet' ) );
 						}
 					}
-					$this->save_cached_balance( $this->user_id, $balance );
-					WOO_Wallet_Helper::announce_transaction( $transaction_id, $this->user_id, $stored_amount, $type );
+					WOO_Wallet_Helper::announce_transaction( $transaction_id, $owner_id, $stored_amount, $type );
 				} else {
 					return false;
 				}
@@ -5423,7 +5447,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				}
 				$low_balance_email = isset( $wallet_emails['Woo_Wallet_Email_Low_Wallet_Balance'] ) ? $wallet_emails['Woo_Wallet_Email_Low_Wallet_Balance'] : null;
 				if ( ! is_null( $low_balance_email ) ) {
-					$low_balance_email->trigger( $this->user_id, $type, $stored_amount );
+					$low_balance_email->trigger( $owner_id, $type, $stored_amount );
 				}
 			} catch ( Throwable $e ) {
 				if ( function_exists( 'wc_get_logger' ) ) {

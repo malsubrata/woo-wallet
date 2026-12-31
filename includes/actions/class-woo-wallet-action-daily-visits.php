@@ -254,21 +254,21 @@ class Action_Daily_Visits extends WooWalletAction {
 			// The configured amount is saved in the store base currency, so
 			// credit it against the base currency to skip active-currency
 			// conversion in the ledger.
-			$transaction_id = woo_wallet()->wallet->credit(
+			woo_wallet()->wallet->credit(
 				$user_id,
 				$amount,
 				sanitize_textarea_field( $this->settings['description'] ?? '' ),
 				array(
 					'currency' => $this->get_base_currency(),
 					'category' => 'engagement_reward',
+					'on_saved' => function () use ( $user_id, $today, $amount ) {
+						update_user_meta( $user_id, '_woo_wallet_daily_visit_last', $today );
+						$key = $this->earned_meta_key();
+						update_user_meta( $user_id, $key, round( (float) get_user_meta( $user_id, $key, true ) + $amount, 6 ) );
+						update_user_meta( $user_id, '_woo_wallet_daily_visit_notice', $amount );
+					},
 				)
 			);
-			if ( $transaction_id ) {
-				update_user_meta( $user_id, '_woo_wallet_daily_visit_last', $today );
-				$key = $this->earned_meta_key();
-				update_user_meta( $user_id, $key, round( (float) get_user_meta( $user_id, $key, true ) + $amount, 6 ) );
-				update_user_meta( $user_id, '_woo_wallet_daily_visit_notice', $amount );
-			}
 		} finally {
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
 			$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK( %s )', $lock ) );

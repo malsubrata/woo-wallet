@@ -91,11 +91,12 @@ class Action_New_Registration extends WooWalletAction {
 				array(
 					'currency' => $this->get_base_currency(),
 					'category' => 'engagement_reward',
+					'on_saved' => function () use ( $user_id ) {
+						update_user_meta( $user_id, '_woo_wallet_new_registration_credited', 'yes' );
+					},
 				)
 			);
 			if ( $transaction_id ) {
-				// Record that the credit has been applied.
-				update_user_meta( $user_id, '_woo_wallet_new_registration_credited', 'yes' );
 				do_action( 'woo_wallet_action_new_registration_credited', $transaction_id, $user_id, $this );
 			}
 		}

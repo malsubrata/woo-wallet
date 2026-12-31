@@ -616,17 +616,19 @@ class Test_Coupon_Cashback_Tax extends WP_UnitTestCase {
 	 *
 	 * @testWith ["on-hold"]
 	 *           ["completed"]
+	 *           ["on-hold", false]
 	 *
 	 * @param string $status Not credited yet, or credited.
+	 * @param bool   $dated  Has a paid date. A bank transfer waiting for staff has none.
 	 */
-	public function test_credit_is_at_most_the_charge_that_was_paid( $status ) {
+	public function test_credit_is_at_most_the_charge_that_was_paid( $status, $dated = true ) {
 		foreach ( self::$rates as $currency => $rate ) {
 			self::$active = $currency;
 			$plain        = $this->plain_coupon( 80 );
 			$order        = $this->checkout( 'woocommerce_store_api_checkout_order_processed', 100, array( $plain, $this->coupon( 'fixed_cart', 50 ) ) );
 			$this->assertEqualsWithDelta( 24.2, $this->fee( $order ), 0.001, "$currency placed" );
 			self::$active = 'KWD' === $currency ? 'INR' : 'KWD';
-			$order->set_date_paid( time() );
+			$order->set_date_paid( $dated ? time() : null );
 			$order->update_status( $status );
 			$order = wc_get_order( $order->get_id() );
 			$order->remove_coupon( $plain );

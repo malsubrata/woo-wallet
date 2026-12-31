@@ -68,6 +68,10 @@ class Action_Product_Review extends WooWalletAction {
 			$this->amount = apply_filters( 'woo_wallet_product_review_action_amount', $this->settings['amount'], $comment_id, $commentdata['user_id'] );
 			$product      = wc_get_product( $commentdata['comment_post_ID'] );
 			if ( $this->amount && $product && apply_filters( 'woo_wallet_product_review_credit', true, $commentdata ) ) {
+				$received = function ( $transaction_id ) use ( $comment_id, $commentdata ) {
+					update_comment_meta( $comment_id, 'wallet_transaction_id', $transaction_id );
+					update_post_meta( $commentdata['comment_post_ID'], "_woo_wallet_comment_commission_received_{$commentdata['user_id']}", true );
+				};
 				// The configured amount is saved in the store base currency, so credit it
 				// against the base currency — never the approver's active currency.
 				$transaction_id = woo_wallet()->wallet->credit(
@@ -77,10 +81,12 @@ class Action_Product_Review extends WooWalletAction {
 					array(
 						'currency' => $this->get_base_currency(),
 						'category' => 'engagement_reward',
+						'on_saved' => $received,
 					)
 				);
-				update_comment_meta( $comment_id, 'wallet_transaction_id', $transaction_id );
-				update_post_meta( $commentdata['comment_post_ID'], "_woo_wallet_comment_commission_received_{$commentdata['user_id']}", true );
+				if ( ! $transaction_id ) {
+					$received( $transaction_id ); // Refused (locked wallet): not tried again, as before.
+				}
 				do_action( 'woo_wallet_after_product_review', $transaction_id, $comment_id );
 			}
 		}
@@ -99,6 +105,10 @@ class Action_Product_Review extends WooWalletAction {
 		}
 		$this->amount = apply_filters( 'woo_wallet_product_review_action_amount', $this->settings['amount'], $comment->comment_ID, $comment->user_id );
 		if ( $this->amount && $product && apply_filters( 'woo_wallet_product_review_credit', true, $comment ) ) {
+			$received = function ( $transaction_id ) use ( $comment, $product ) {
+				update_comment_meta( $comment->comment_ID, 'wallet_transaction_id', $transaction_id );
+				update_post_meta( $product->get_id(), "_woo_wallet_comment_commission_received_{$comment->user_id}", true );
+			};
 			// The configured amount is saved in the store base currency, so credit it
 			// against the base currency — never the approver's active currency.
 			$transaction_id = woo_wallet()->wallet->credit(
@@ -108,10 +118,12 @@ class Action_Product_Review extends WooWalletAction {
 				array(
 					'currency' => $this->get_base_currency(),
 					'category' => 'engagement_reward',
+					'on_saved' => $received,
 				)
 			);
-			update_comment_meta( $comment->comment_ID, 'wallet_transaction_id', $transaction_id );
-			update_post_meta( $product->get_id(), "_woo_wallet_comment_commission_received_{$comment->user_id}", true );
+			if ( ! $transaction_id ) {
+				$received( $transaction_id ); // Refused (locked wallet): not tried again, as before.
+			}
 			do_action( 'woo_wallet_after_product_review', $transaction_id, $comment->comment_ID );
 		}
 	}

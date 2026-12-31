@@ -561,22 +561,25 @@ class Woo_Wallet_Action_Sell_Content extends WooWalletAction {
 					$profit_share           = $this->settings['profit_share'];
 					$purchase_description   = str_replace( array( '#title#', '#link_with_title#' ), array( $title, '<a href="' . $post_link . '">' . $title . '</a>' ), $this->settings['purchase_description'] );
 					$sell_description       = str_replace( array( '#title#', '#link_with_title#' ), array( $title, '<a href="' . $post_link . '">' . $title . '</a>' ), $this->settings['sell_description'] );
-					$transaction_id         = woo_wallet()->wallet->debit( $user_id, $tw_sell_content_amount, $purchase_description, array( 'currency' => $this->get_base_currency() ) );
 					$expiration             = intval( $this->settings['expiration'] );
+					/*
+					 * Mark paid on the buyer's debit, before the author's profit share and before
+					 * the emails. The marker records that THIS BUYER has been charged, so it has to
+					 * land as soon as the charge is durable: whatever fails afterwards, a retry
+					 * must not charge them a second time.
+					 */
+					$transaction_id = woo_wallet()->wallet->debit(
+						$user_id,
+						$tw_sell_content_amount,
+						$purchase_description,
+						array(
+							'currency' => $this->get_base_currency(),
+							'on_saved' => function () use ( $transient, $expiration ) {
+								set_transient( $transient, self::MARKER, $expiration ? $expiration * DAY_IN_SECONDS : 0 );
+							},
+						)
+					);
 					if ( $transaction_id ) {
-						/*
-						 * Mark paid on the buyer's debit, before the author's profit share.
-						 * The marker records that THIS BUYER has been charged, so it has to
-						 * land as soon as the charge is durable: if the profit-share credit
-						 * throws — a third-party listener on woo_wallet_transaction_recorded,
-						 * a DB error, a locked author account — the buyer's debit has already
-						 * committed, and a retry must not charge them a second time.
-						 */
-						if ( $expiration ) {
-							set_transient( $transient, self::MARKER, $expiration * DAY_IN_SECONDS );
-						} else {
-							set_transient( $transient, self::MARKER );
-						}
 						if ( $profit_share ) {
 							$profit = $tw_sell_content_amount * $profit_share / 100;
 							woo_wallet()->wallet->credit( $post_author, $profit, $sell_description, array( 'currency' => $this->get_base_currency() ) );
