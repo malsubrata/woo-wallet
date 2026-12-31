@@ -993,4 +993,155 @@ class Test_Cashback_Multicurrency extends WP_UnitTestCase {
 			}
 		}
 	}
+
+	/**
+	 * Product and category rules, percent and fixed: product fixed, category fixed, credit settings.
+	 *
+	 * @return array
+	 */
+	public function provide_free_line_setups() {
+		return array(
+			'product 10%'            => array( array( 'cashback_rule' => 'product', 'cashback_amount' => 10 ), 0, 0 ),
+			'product fixed 5'        => array( array( 'cashback_rule' => 'product' ), 5, 0 ),
+			'product rule, global 5' => array( array( 'cashback_rule' => 'product', 'cashback_type' => 'fixed', 'cashback_amount' => 5 ), 0, 0 ),
+			'category 10%'           => array( array( 'cashback_rule' => 'product_cat', 'cashback_amount' => 10 ), 0, 0 ),
+			'category fixed 5'       => array( array( 'cashback_rule' => 'product_cat' ), 0, 5 ),
+			'per item, 10%'          => array( array( 'cashback_rule' => 'product', 'cashback_amount' => 10, 'max_cashback_scope' => 'per_item' ), 0, 0 ),
+		);
+	}
+
+	/**
+	 * A line given away for 0 earns nothing. It earned cashback on the product's normal price,
+	 * read in the active currency and credited as the order currency (N-A).
+	 *
+	 * @dataProvider provide_free_line_setups
+	 * @param array $settings      Credit settings.
+	 * @param float $product_fixed Fixed product cashback.
+	 * @param float $term_fixed    Fixed category cashback.
+	 */
+	public function test_free_order_line_earns_nothing( $settings, $product_fixed, $term_fixed ) {
+		$this->settings( $settings );
+		$gift = $this->product( 100, $product_fixed, $term_fixed );
+		foreach ( array( 'USD', 'KWD', 'INR' ) as $currency ) {
+			foreach ( array( 'USD', 'KWD', 'INR' ) as $active ) {
+				self::$active = 'USD';
+				$paid_only    = $this->make_order( $gift, $currency );
+				$with_gift    = $this->make_order( $gift, $currency );
+				$free_only    = $this->make_order( $gift, $currency );
+				foreach ( $free_only->get_items() as $item ) {
+					$item->set_subtotal( 0 );
+					$item->set_total( 0 );
+					$item->save();
+				}
+				$item = new WC_Order_Item_Product();
+				$item->set_product( $gift );
+				$item->set_quantity( 2 );
+				$item->set_subtotal( 0 );
+				$item->set_total( 0 );
+				$with_gift->add_item( $item );
+				$with_gift->save();
+				self::$active = $active;
+				foreach ( array( $paid_only, $with_gift, $free_only ) as $order ) {
+					wc_get_order( $order->get_id() )->update_status( 'completed' );
+				}
+				$label = "order $currency, active $active";
+				$this->assertGreaterThan( 4.9, $this->ledger( $paid_only->get_customer_id() ), $label );
+				$this->assertEqualsWithDelta( $this->ledger( $paid_only->get_customer_id() ), $this->ledger( $with_gift->get_customer_id() ), 0.001, $label );
+				$this->assertEqualsWithDelta( 0.0, $this->ledger( $free_only->get_customer_id() ), 0.001, $label );
+			}
+		}
+	}
+
+	/**
+	 * The cart shows what the order will earn: nothing for a line another plugin set to 0.
+	 *
+	 * @dataProvider provide_free_line_setups
+	 * @param array $settings      Credit settings.
+	 * @param float $product_fixed Fixed product cashback.
+	 * @param float $term_fixed    Fixed category cashback.
+	 */
+	public function test_free_cart_line_earns_nothing( $settings, $product_fixed, $term_fixed ) {
+		$this->settings( $settings );
+		$gift = $this->product( 100, $product_fixed, $term_fixed );
+		if ( ! WC()->cart ) {
+			wc_load_cart();
+		}
+		WC()->cart->empty_cart();
+		$free = static function ( $cart ) {
+			foreach ( $cart->get_cart() as $line ) {
+				$line['data']->set_price( 0 );
+			}
+		};
+		add_action( 'woocommerce_before_calculate_totals', $free );
+		WC()->cart->add_to_cart( $gift->get_id(), 1 );
+		WC()->cart->calculate_totals();
+		remove_action( 'woocommerce_before_calculate_totals', $free );
+		$this->assertCount( 1, WC()->cart->get_cart() );
+		$this->assertEqualsWithDelta( 0.0, (float) woo_wallet()->cashback->calculate_cashback(), 0.001 );
+	}
+
+	/**
+	 * Product pages ask without a price and still get the product's own.
+	 */
+	public function test_product_page_cashback_uses_the_product_price() {
+		$this->settings( array( 'cashback_amount' => 10 ) );
+		$product = $this->product( 100 );
+		$this->assertEqualsWithDelta( 10.0, Woo_Wallet_Cashback::get_product_cashback_amount( $product ), 0.001 );
+		$this->assertEqualsWithDelta( 10.0, Woo_Wallet_Cashback::get_product_category_wise_cashback_amount( $product ), 0.001 );
+	}
+
+	/**
+	 * A small unit price is not a free line, and the session's decimals do not size the cashback.
+	 *
+	 * @dataProvider provide_small_unit_prices
+	 * @param string $rule     Cashback rule.
+	 * @param int    $decimals Price decimals of the session.
+	 * @param float  $unit     Unit price, USD.
+	 * @param int    $qty      Quantity.
+	 * @param float  $expected Cashback at 10%, USD.
+	 */
+	public function test_small_unit_price_is_not_free( $rule, $decimals, $unit, $qty, $expected ) {
+		$this->settings( array( 'cashback_rule' => $rule, 'cashback_amount' => 10 ) );
+		$order = $this->make_order( $this->product( $unit ), 'USD' );
+		foreach ( $order->get_items() as $item ) {
+			$item->set_quantity( $qty );
+			$item->set_subtotal( $unit * $qty );
+			$item->set_total( $unit * $qty );
+			$item->save();
+		}
+		$session = static function () use ( $decimals ) {
+			return $decimals;
+		};
+		add_filter( 'wc_get_price_decimals', $session );
+		wc_get_order( $order->get_id() )->update_status( 'completed' );
+		remove_filter( 'wc_get_price_decimals', $session );
+		$this->assertEqualsWithDelta( $expected, $this->ledger( $order->get_customer_id() ), 0.001 );
+	}
+
+	/**
+	 * Rule, session decimals, unit price, quantity, cashback.
+	 *
+	 * @return array
+	 */
+	public function provide_small_unit_prices() {
+		$cases = array();
+		foreach ( array( 'product', 'product_cat' ) as $rule ) {
+			$cases[ "$rule, 1000 x 0.004" ]          = array( $rule, 2, 0.004, 1000, 0.4 );
+			$cases[ "$rule, 100 x 0.40, 0 decimals" ] = array( $rule, 0, 0.4, 100, 4.0 );
+			$cases[ "$rule, 100 x 0.60, 0 decimals" ] = array( $rule, 0, 0.6, 100, 6.0 );
+		}
+		return $cases;
+	}
+
+	/**
+	 * The product of an order line was deleted: no cashback for it, and no fatal error.
+	 */
+	public function test_category_cashback_with_a_deleted_product() {
+		$this->settings( array( 'cashback_rule' => 'product_cat', 'cashback_amount' => 10 ) );
+		$product = $this->product( 100 );
+		$order   = $this->make_order( $product, 'USD' );
+		$product->delete( true );
+		wc_get_order( $order->get_id() )->update_status( 'completed' );
+		$this->assertEqualsWithDelta( 0.0, $this->ledger( $order->get_customer_id() ), 0.001 );
+	}
 }

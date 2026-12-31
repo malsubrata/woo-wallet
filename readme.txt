@@ -161,11 +161,14 @@ Nothing is sent unless the administrator ticks the consent box (unticked by defa
 * Fix - Cancelling or refunding a part-paid order returns the wallet amount after the order currency was changed.
 * Fix - The refund that completes an order returns all of the wallet amount still left on it, even if earlier refunds returned none.
 * Fix - A wallet payment that was already refunded can no longer be deleted for a second return, including partial payments whose order is deleted after this update. Bulk delete in the REST API deletes nothing if the selection includes one.
+* Fix - Multisite: a wallet payment for an order on another site can only be deleted on that site.
 * Fix - Wallet amounts taken by versions before 1.7.6 are no longer returned twice when the transaction is deleted and its order is cancelled or refunded, if the transaction can still be matched to its order.
 * Fix - The displayed wallet balance is rounded down, so it is never more than the customer can spend.
 * Fix - Retrying a declined card keeps the wallet amount in more cases, and the block checkout stops if the total rose during the click.
 * Fix - Orders paid without the wallet amount their payment started with go on hold for review.
 * Fix - A wallet payment, top-up, cashback or refund is no longer recorded twice when another plugin fails while the transaction or its order is being saved. The failure is written to the WooCommerce log (source: woo-wallet).
+* Fix - Free order lines, such as gifts, no longer earn product or category cashback.
+* Fix - Product and category cashback on orders is calculated from the exact item price, not a rounded one.
 * Fix - Reopening a cancelled order no longer credits cashback the customer had already spent a second time.
 * Fix - Cashback is no longer credited to an order that is cancelled, refunded, failed or in the trash.
 * Fix - Reopening a cancelled order no longer credits again the cashback that its refunds had taken back.

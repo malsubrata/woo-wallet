@@ -103,6 +103,13 @@ jobs:
         working-directory: wp/wp-content/plugins/woo-wallet
         run: composer test
 
+      # Skipped above: they need a network. Last, because it turns the test database into one.
+      - name: Run PHPUnit (multisite)
+        working-directory: wp/wp-content/plugins/woo-wallet
+        env:
+          WP_MULTISITE: '1'
+        run: vendor/bin/phpunit --group ms-required
+
   phpcs:
     name: PHPCS
     runs-on: ubuntu-latest

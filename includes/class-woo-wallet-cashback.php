@@ -252,6 +252,7 @@ if ( ! class_exists( 'Woo_Wallet_Cashback' ) ) {
 			}
 			$currency = $order->get_currency( 'edit' );
 			self::init_cashback_settings( $currency );
+			// Item prices are not rounded (1.7.7): a price under half a cent would read as a free line.
 			switch ( self::$cashback_rule ) {
 				case 'product':
 					if ( count( $order->get_items() ) > 0 ) {
@@ -259,7 +260,7 @@ if ( ! class_exists( 'Woo_Wallet_Cashback' ) ) {
 							$product_id       = $item->get_variation_id() ? $item->get_variation_id() : $item->get_product_id();
 							$product          = wc_get_product( $product_id );
 							$qty              = $item->get_quantity();
-							$cashback_amount += self::get_product_cashback_amount( $product, $qty, (float) $order->get_item_subtotal( $item, false, true ), $max_cashback_scope, $currency );
+							$cashback_amount += self::get_product_cashback_amount( $product, $qty, (float) $order->get_item_subtotal( $item, false, false ), $max_cashback_scope, $currency );
 						}
 					}
 					break;
@@ -269,7 +270,7 @@ if ( ! class_exists( 'Woo_Wallet_Cashback' ) ) {
 							$product_id       = $item->get_variation_id() ? $item->get_variation_id() : $item->get_product_id();
 							$product          = wc_get_product( $product_id );
 							$qty              = $item->get_quantity();
-							$cashback_amount += self::get_product_category_wise_cashback_amount( $product, $qty, (float) $order->get_item_subtotal( $item, false, true ), $max_cashback_scope, $currency );
+							$cashback_amount += self::get_product_category_wise_cashback_amount( $product, $qty, (float) $order->get_item_subtotal( $item, false, false ), $max_cashback_scope, $currency );
 						}
 					}
 					break;
@@ -311,14 +312,14 @@ if ( ! class_exists( 'Woo_Wallet_Cashback' ) ) {
 		 *
 		 * @param WC_Product $product        product.
 		 * @param int        $qty            qty.
-		 * @param float      $product_price  product_price.
+		 * @param float|null $product_price  Price of one item. Null = the product's own price. 0 = given away, earns nothing (1.7.7).
 		 * @param string     $scope          'per_item' | 'per_order'. Defaults to 'per_order'.
 		 * @param string     $currency       Currency of $product_price and the result; '' = active (1.7.6).
 		 * @return float
 		 *
 		 * @since 1.6.1 Added $scope param (R6). Existing callers without the param get 'per_order'.
 		 */
-		public static function get_product_cashback_amount( $product, $qty = 1, $product_price = 0, $scope = 'per_order', $currency = '' ) {
+		public static function get_product_cashback_amount( $product, $qty = 1, $product_price = null, $scope = 'per_order', $currency = '' ) {
 			self::init_cashback_settings( $currency );
 			$cashback_amount = 0;
 			if ( ! $product ) {
@@ -328,7 +329,7 @@ if ( ! class_exists( 'Woo_Wallet_Cashback' ) ) {
 
 			$product_wise_cashback_type   = get_post_meta( $product->get_id(), '_cashback_type', true );
 			$product_wise_cashback_amount = get_post_meta( $product->get_id(), '_cashback_amount', true ) ? floatval( get_post_meta( $product->get_id(), '_cashback_amount', true ) ) : 0;
-			if ( ! $product_price ) {
+			if ( null === $product_price ) {
 				if ( 'incl' === get_option( 'woocommerce_tax_display_cart' ) ) {
 					$product_price = wc_get_price_including_tax( $product );
 				} else {
@@ -370,16 +371,19 @@ if ( ! class_exists( 'Woo_Wallet_Cashback' ) ) {
 		 *
 		 * @param WC_Product $product       product.
 		 * @param int        $qty           qty.
-		 * @param float      $product_price product_price.
+		 * @param float|null $product_price Price of one item. Null = the product's own price. 0 = given away, earns nothing (1.7.7).
 		 * @param string     $scope         'per_item' | 'per_order'. Defaults to 'per_order'.
 		 * @param string     $currency      Currency of $product_price and the result; '' = active (1.7.6).
 		 * @return float
 		 *
 		 * @since 1.6.1 Added $scope param (R6).
 		 */
-		public static function get_product_category_wise_cashback_amount( $product, $qty = 1, $product_price = 0, $scope = 'per_order', $currency = '' ) {
+		public static function get_product_category_wise_cashback_amount( $product, $qty = 1, $product_price = null, $scope = 'per_order', $currency = '' ) {
 			self::init_cashback_settings( $currency );
 			$cashback_amount    = 0;
+			if ( ! $product ) {
+				return $cashback_amount;
+			}
 			$apply_per_line_cap = ( 'per_item' === $scope );
 
 			if ( $product->get_parent_id( 'edit' ) ) {
@@ -388,7 +392,7 @@ if ( ! class_exists( 'Woo_Wallet_Cashback' ) ) {
 				$term_ids = $product->get_category_ids( 'edit' );
 			}
 			$category_wise_cashback_amounts = array();
-			if ( ! $product_price ) {
+			if ( null === $product_price ) {
 				if ( 'incl' === get_option( 'woocommerce_tax_display_cart' ) ) {
 					$product_price = wc_get_price_including_tax( $product );
 				} else {

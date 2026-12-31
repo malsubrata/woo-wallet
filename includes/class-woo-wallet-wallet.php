@@ -1076,6 +1076,11 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			}
 			$user_id = (int) $user_id;
 
+			$other_site = $this->get_other_site_refusal( $transaction_id );
+			if ( $other_site ) {
+				return $other_site;
+			}
+
 			// A debit that paid an order: take that order's refund lock first (refund lock, then
 			// user lock, as every refund path does). Not waited for (1.7.7): whoever holds it is
 			// returning this very debit, and deleting it afterwards would give the money back twice.
@@ -1105,6 +1110,10 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 */
 		public function get_delete_refusal( int $transaction_id ): ?WP_Error {
 			global $wpdb;
+			$other_site = $this->get_other_site_refusal( $transaction_id );
+			if ( $other_site ) {
+				return $other_site;
+			}
 			$payment = $this->find_order_of_debit( $transaction_id );
 			if ( ! $payment ) {
 				return null;
@@ -1113,6 +1122,34 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 				return $this->order_being_refunded_error();
 			}
 			return $this->is_order_debit_returned( $payment, $transaction_id ) ? $this->debit_already_returned_error( $payment['order_id'] ) : null;
+		}
+
+		/**
+		 * Refusal: the debit paid an order of another site of the network. The sites share the
+		 * ledger but not the orders, and order ids repeat, so only that site can check whether the
+		 * money went back and record the delete on the order.
+		 *
+		 * @since 1.7.7
+		 * @param int $transaction_id Transaction id.
+		 * @return WP_Error|null Null when it may be deleted here, also when that site no longer exists.
+		 */
+		private function get_other_site_refusal( int $transaction_id ): ?WP_Error {
+			$row = is_multisite() ? get_wallet_transaction( $transaction_id ) : null;
+			if ( ! $row || 'debit' !== $row->type || (int) $row->deleted || (int) $row->blog_id === get_current_blog_id() ) {
+				return null;
+			}
+			$site = get_site( (int) $row->blog_id );
+			// Without a link (before 1.7.6): by category, or by the order number in the description.
+			$paid_order = in_array( $row->category, array( 'purchase', 'partial_payment' ), true )
+				|| ( 'other' === $row->category && preg_match( '/#\S*\d/', (string) $row->details ) )
+				|| get_wallet_transaction_meta( $transaction_id, '_partial_payment_order_id', 0 )
+				|| get_wallet_transaction_meta( $transaction_id, '_order_payment_order_id', 0 )
+				|| get_wallet_transaction_meta( $transaction_id, '_partial_payment_returned', 0 );
+			if ( ! $site || ! $paid_order ) {
+				return null;
+			}
+			/* translators: 1: site name, 2: site address */
+			return new WP_Error( 'woo_wallet_other_site', sprintf( __( 'This transaction paid for an order on another site of this network: %1$s (%2$s). Delete it there, where the order can be checked.', 'woo-wallet' ), $site->blogname, $site->home ) );
 		}
 
 		/**
@@ -1143,7 +1180,8 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 * @since 1.7.7
 		 * @param int  $transaction_id  Transaction id.
 		 * @param bool $include_deleted Also a deleted row ("Delete log" keeps the money out).
-		 * @return array{kind: string, order_id: int, refund_lock: string}|null kind is partial|full. Null for any other
+		 * @return array{kind: string, order_id: int, refund_lock: string, order_gone?: bool}|null kind is partial|full.
+		 *               order_gone: of a site that no longer exists; an order with this id here is another one. Null for any other
 		 *               row, and when the order of a payment from before 1.7.6 (no link) is not found.
 		 */
 		private function find_order_of_debit( int $transaction_id, bool $include_deleted = false ): ?array {
@@ -1151,6 +1189,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			if ( ! $row || 'debit' !== $row->type || ( (int) $row->deleted && ! $include_deleted ) ) {
 				return null;
 			}
+			$order_gone = is_multisite() && (int) $row->blog_id !== get_current_blog_id();
 			foreach ( array( 'partial' => '_partial_payment_order_id', 'full' => '_order_payment_order_id' ) as $kind => $key ) {
 				$order_id = absint( get_wallet_transaction_meta( $transaction_id, $key, 0 ) );
 				if ( $order_id ) {
@@ -1158,6 +1197,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 						'kind'        => $kind,
 						'order_id'    => $order_id,
 						'refund_lock' => ( 'partial' === $kind ? 'woo_wallet_refund_partial_' : 'woo_wallet_order_refund_' ) . $order_id,
+						'order_gone'  => $order_gone,
 					);
 				}
 			}
@@ -1172,7 +1212,11 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 					'kind'        => 'partial',
 					'order_id'    => $partial_id,
 					'refund_lock' => 'woo_wallet_refund_partial_' . $partial_id,
+					'order_gone'  => $order_gone,
 				);
+			}
+			if ( $order_gone ) {
+				return null; // The look-ups below search this site's orders.
 			}
 			// Also for category partial_payment: 1.6.3 stored full payments with it.
 			$ids = wc_get_orders(
@@ -3081,7 +3125,7 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 			if ( 'full' === $payment['kind'] && get_wallet_transaction_meta( $transaction_id, '_order_payment_refunded' ) ) {
 				return true; // On this order, on one split from it, or on one deleted since.
 			}
-			$order = WOO_Wallet_Helper::get_order_for_update( $payment['order_id'] );
+			$order = empty( $payment['order_gone'] ) ? WOO_Wallet_Helper::get_order_for_update( $payment['order_id'] ) : null;
 			if ( $order && 'full' === $payment['kind'] ) {
 				// The counter first, whatever the order looks like now: it may since have been paid by
 				// card, moved to another gateway or given to another customer.
@@ -3120,6 +3164,9 @@ if ( ! class_exists( 'Woo_Wallet_Wallet' ) ) {
 		 * @since 1.7.7
 		 */
 		private function mark_order_debit_deleted( array $payment, int $transaction_id ): void {
+			if ( ! empty( $payment['order_gone'] ) ) {
+				return;
+			}
 			$order_id = $payment['order_id'];
 			$key      = 'partial' === $payment['kind'] ? '_woo_wallet_partial_debit_deleted' : '_woo_wallet_payment_debit_deleted';
 			// Meta only, not save(): WC_Order::save() runs third-party hooks and swallows an Exception
