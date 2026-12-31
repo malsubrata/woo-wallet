@@ -161,9 +161,10 @@ Nothing is sent unless the administrator ticks the consent box (unticked by defa
 * Fix - Refunded orders paid with the wallet again are charged again, unless the refund credit was deleted. Raised totals go on hold.
 * Fix - The final refund returns all of the wallet share that is left.
 * Fix - Reopened orders no longer earn cashback twice, and cancelled orders earn none.
+* Fix - With cashback taken back on refunds, a refund made before the cashback was credited counts too.
 * Fix - Duplicated orders no longer share the wallet records of the original. Completing a copy made before this update can take its wallet amount.
 * Fix - Coupon cashback includes tax where cart prices show it (new orders), so payouts can rise.
-* Fix - Coupon cashback is only paid if the order was charged for it, and the charge goes when the coupon is removed. Guests now pay the full price on block checkout too, and get the cashback once the order is linked to an account.
+* Fix - Coupon cashback is never more than the order was charged for it, and the charge follows the coupon until the order is paid. Guests now pay the full price on block checkout too, and get the cashback once the order is linked to an account.
 * Fix - Free order lines earn no product or category cashback, and small item prices are not rounded.
 * Fix - Fixed top-up gateway charges are converted to the order currency.
 * Fix - The displayed balance is rounded down, not up.

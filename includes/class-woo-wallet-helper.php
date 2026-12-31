@@ -529,6 +529,7 @@ class WOO_Wallet_Helper {
 			$order->delete_meta_data( '_coupon_cashback_amount' );
 			$order->delete_meta_data( '_coupon_cashback_with_tax' );
 			$order->delete_meta_data( '_coupon_cashback_parked_codes' );
+			$order->delete_meta_data( '_coupon_cashback_paid_charge' );
 		}
 		$order->update_meta_data( '_woo_wallet_records_order_id', $order->get_id() );
 		if ( $copied ) {
@@ -613,6 +614,8 @@ class WOO_Wallet_Helper {
 		$fee->set_tax_status( 'none' );
 		$fee->update_meta_data( '_wc_wallet_cashback_fee', '1' );
 		$fee->update_meta_data( '_wc_wallet_cashback_codes', $codes );
+		// To see later that the discount changed: see sync_coupon_cashback_charge().
+		$fee->update_meta_data( '_wc_wallet_cashback_discount', woo_wallet()->wallet->compute_order_coupon_cashback( $order, $codes ) );
 		$order->add_item( $fee );
 	}
 

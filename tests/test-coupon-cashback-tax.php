@@ -551,4 +551,266 @@ class Test_Coupon_Cashback_Tax extends WP_UnitTestCase {
 			$this->assertSame( $expected, $data['extensions']['woo-wallet']['guest_cashback_coupon'] );
 		}
 	}
+
+	/**
+	 * A coupon that is only a discount.
+	 *
+	 * @param float $percent percent.
+	 * @return string Code.
+	 */
+	private function plain_coupon( $percent ) {
+		$code = $this->coupon( 'percent', $percent );
+		delete_post_meta( wc_get_coupon_id_by_code( $code ), '_is_coupon_cashback' );
+		return $code;
+	}
+
+	/**
+	 * Notes of an order, as one text.
+	 *
+	 * @param int $order_id order id.
+	 * @return string
+	 */
+	private function notes( $order_id ) {
+		return implode( "\n", wp_list_pluck( wc_get_order_notes( array( 'order_id' => $order_id ) ), 'content' ) );
+	}
+
+	/**
+	 * M1: a plain 99% coupon left 1 for the 50 cashback coupon. WooCommerce refuses the plain one
+	 * when the order is paid later: the charge follows the cashback coupon. It stayed 1.21, so the
+	 * customer paid 61.71 and got 60.50.
+	 *
+	 * @dataProvider hooks
+	 *
+	 * @param string $hook checkout hook.
+	 */
+	public function test_charge_follows_the_discount_of_an_unpaid_order( $hook ) {
+		$controller = new Automattic\WooCommerce\StoreApi\Utilities\OrderController();
+		$validate   = new ReflectionMethod( $controller, 'validate_coupons' );
+		$validate->setAccessible( true );
+		foreach ( self::$rates as $currency => $rate ) {
+			self::$active = $currency;
+			$plain        = $this->plain_coupon( 99 );
+			$order        = $this->checkout( $hook, 100, array( $plain, $this->coupon( 'fixed_cart', 50 ) ) );
+			$this->assertEqualsWithDelta( 1.21, (float) $order->get_total(), 0.001, "$currency placed" );
+			$this->assertEqualsWithDelta( 1.21, $this->fee( $order ), 0.001, "$currency placed" );
+			$coupon = new WC_Coupon( $plain );
+			$coupon->set_email_restrictions( array( 'somebody@else.test' ) );
+			$coupon->save();
+			wp_cache_flush();
+			try {
+				$validate->invoke( $controller, $order, true );
+				$this->fail( 'WooCommerce refuses the coupon.' );
+			} catch ( Automattic\WooCommerce\StoreApi\Exceptions\RouteException $e ) {
+				$this->assertSame( 'woocommerce_rest_order_coupon_errors', $e->getErrorCode() );
+			}
+			$order = wc_get_order( $order->get_id() );
+			$this->assertEqualsWithDelta( 121.0, (float) $order->get_total(), 0.011, "$currency asked" );
+			$this->assertEqualsWithDelta( 60.5, $this->fee( $order ), 0.001, "$currency charge" );
+			self::$active = 'KWD' === $currency ? 'INR' : 'KWD';
+			$this->assert_credited( $order, round( 60.5 / $rate, 2 ), $currency );
+		}
+	}
+
+	/**
+	 * The same on a paid order, by staff: what was paid stays, and only that is credited.
+	 *
+	 * @testWith ["on-hold"]
+	 *           ["completed"]
+	 *
+	 * @param string $status Not credited yet, or credited.
+	 */
+	public function test_credit_is_at_most_the_charge_that_was_paid( $status ) {
+		foreach ( self::$rates as $currency => $rate ) {
+			self::$active = $currency;
+			$plain        = $this->plain_coupon( 80 );
+			$order        = $this->checkout( 'woocommerce_store_api_checkout_order_processed', 100, array( $plain, $this->coupon( 'fixed_cart', 50 ) ) );
+			$this->assertEqualsWithDelta( 24.2, $this->fee( $order ), 0.001, "$currency placed" );
+			self::$active = 'KWD' === $currency ? 'INR' : 'KWD';
+			$order->set_date_paid( time() );
+			$order->update_status( $status );
+			$order = wc_get_order( $order->get_id() );
+			$order->remove_coupon( $plain );
+			$order = wc_get_order( $order->get_id() );
+			$this->assertEqualsWithDelta( 24.2, $this->fee( $order ), 0.001, "$currency charge" );
+			$this->assert_credited( $order, round( 24.2 / $rate, 2 ), $currency );
+		}
+	}
+
+	/**
+	 * Staff lower the charge of an unpaid order: a recalculation keeps it, and it is the credit.
+	 */
+	public function test_charge_changed_by_staff_stays() {
+		$order = $this->checkout( 'woocommerce_store_api_checkout_order_processed', 100, array( $this->coupon( 'fixed_cart', 10 ) ) );
+		foreach ( $order->get_fees() as $fee ) {
+			$fee->set_total( 5 );
+			$fee->save();
+		}
+		$order = wc_get_order( $order->get_id() );
+		$order->calculate_totals();
+		$order = wc_get_order( $order->get_id() );
+		$this->assertEqualsWithDelta( 5.0, $this->fee( $order ), 0.001 );
+		$this->assert_credited( $order, 5.0, 'lowered' );
+	}
+
+	/**
+	 * Half of the order is refunded before the status that credits: half of the cashback is due.
+	 *
+	 * @testWith ["customer"]
+	 *           ["linked"]
+	 *
+	 * @param string $who Customer's order, or a guest's that is linked after the refund.
+	 */
+	public function test_refund_before_the_credit_takes_its_share( $who ) {
+		update_option( '_wallet_settings_credit', array_merge( get_option( '_wallet_settings_credit' ), array( 'cashback_clawback_on_refund' => 'on' ) ) );
+		foreach ( self::$rates as $currency => $rate ) {
+			self::$active = $currency;
+			$code         = $this->coupon( 'fixed_cart', 10 );
+			$hook         = 'woocommerce_store_api_checkout_order_processed';
+			$order        = 'linked' === $who ? $this->guest_checkout( $hook, $code ) : $this->checkout( $hook, 100, array( $code ) );
+			self::$active = 'KWD' === $currency ? 'INR' : 'KWD';
+			$order->update_status( 'linked' === $who ? 'completed' : 'on-hold' );
+			$this->assertNotWPError( wc_create_refund( array( 'order_id' => $order->get_id(), 'amount' => 60.5 ) ) );
+			$order = wc_get_order( $order->get_id() );
+			if ( 'linked' === $who ) {
+				$order->set_customer_id( self::factory()->user->create() );
+				$order->save();
+			} else {
+				$order->update_status( 'completed' );
+			}
+			$this->assertEqualsWithDelta( 6.05 / $rate, $this->raw( $order ), 0.011, "$currency half" );
+			$this->assertNotWPError( wc_create_refund( array( 'order_id' => $order->get_id(), 'amount' => 60.5 ) ) );
+			$this->assertEqualsWithDelta( 0.0, $this->raw( $order ), 0.011, "$currency all" );
+		}
+	}
+
+	/**
+	 * The credit fails while a guest order is linked: staff are told, and Recalculate credits the
+	 * cashback of the order, less the share of earlier refunds, once.
+	 *
+	 * @testWith ["busy"]
+	 *           ["locked"]
+	 *
+	 * @param string $why Order lock taken by another request, or the wallet is locked.
+	 */
+	public function test_failed_credit_while_linking( $why ) {
+		require_once WOO_WALLET_ABSPATH . 'includes/class-woo-wallet-admin.php';
+		update_option( '_wallet_settings_credit', array_merge( get_option( '_wallet_settings_credit' ), array( 'cashback_clawback_on_refund' => 'on' ) ) );
+		$general = function () {
+			return 7.0;
+		};
+		add_filter( 'woo_wallet_form_order_cashback_amount', $general );
+		add_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+		$other = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		foreach ( self::$rates as $currency => $rate ) {
+			self::$active = $currency;
+			$order        = $this->guest_checkout( 'woocommerce_store_api_checkout_order_processed', $this->coupon( 'fixed_cart', 10 ) );
+			self::$active = 'KWD' === $currency ? 'INR' : 'KWD';
+			$id           = $order->get_id();
+			$user_id      = self::factory()->user->create();
+			$order->update_status( 'completed' );
+			$this->assertNotWPError( wc_create_refund( array( 'order_id' => $id, 'amount' => 60.5 ) ) );
+			if ( 'busy' === $why ) {
+				$this->assertSame( '1', (string) $other->get_var( $other->prepare( 'SELECT GET_LOCK(%s, 0)', 'woo_wallet_cashback_' . $id ) ) );
+			} else {
+				update_user_meta( $user_id, '_is_wallet_locked', true );
+			}
+			$order = wc_get_order( $id );
+			$order->set_customer_id( $user_id );
+			$order->save();
+			$this->assertEqualsWithDelta( 0.0, $this->raw( $order ), 0.001, "$currency linked" );
+			$this->assertSame( 1, substr_count( $this->notes( $id ), 'Recalculate order cashback' ), $this->notes( $id ) );
+			$other->get_var( $other->prepare( 'SELECT RELEASE_LOCK(%s)', 'woo_wallet_cashback_' . $id ) );
+			delete_user_meta( $user_id, '_is_wallet_locked' );
+			foreach ( array( 1, 2 ) as $click ) {
+				Woo_Wallet_Admin::instance()->recalculate_order_cashback( wc_get_order( $id ) );
+				$this->assertEqualsWithDelta( ( 12.1 + 7.0 ) / 2 / $rate, $this->raw( $order ), 0.016, "$currency recalculated, click $click" );
+			}
+		}
+		$other->close();
+		remove_filter( 'woo_wallet_form_order_cashback_amount', $general );
+		remove_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+	}
+
+	/**
+	 * The store credits on "processing" only, and the guest order is completed when it is linked:
+	 * nothing would credit it any more, so staff are told. Not while a later status will credit.
+	 */
+	public function test_linked_in_a_status_without_cashback() {
+		$hook  = 'woocommerce_store_api_checkout_order_processed';
+		$cases = array(
+			array( 'processing', 'completed', 1 ),
+			array( 'completed', 'processing', 0 ),
+			array( 'processing', 'cancelled', 0 ),
+			array( 'processing', 'pending', 0 ),
+		);
+		foreach ( $cases as list( $credits_on, $status, $notes ) ) {
+			update_option( '_wallet_settings_credit', array_merge( get_option( '_wallet_settings_credit' ), array( 'process_cashback_status' => array( $credits_on ) ) ) );
+			$order = $this->guest_checkout( $hook, $this->coupon( 'fixed_cart', 10 ) );
+			$order->update_status( $status );
+			$order = wc_get_order( $order->get_id() );
+			$order->set_customer_id( self::factory()->user->create() );
+			$order->save();
+			$this->assertEqualsWithDelta( 0.0, $this->raw( $order ), 0.001, $status );
+			$this->assertSame( $notes, substr_count( $this->notes( $order->get_id() ), 'coupon cashback of this order was not credited' ), "$status: " . $this->notes( $order->get_id() ) );
+		}
+	}
+
+	/**
+	 * Staff or the REST API take all coupons off a paid order and put back only the cashback ones:
+	 * the charge is what was paid for it, not today's larger discount.
+	 */
+	public function test_charge_of_a_paid_order_is_not_raised_by_putting_coupons_back() {
+		foreach ( self::$rates as $currency => $rate ) {
+			self::$active = $currency;
+			$plain        = $this->plain_coupon( 80 );
+			$codes        = array( $this->coupon( 'fixed_cart', 5 ), $this->coupon( 'fixed_cart', 45 ) );
+			$order        = $this->checkout( 'woocommerce_store_api_checkout_order_processed', 100, array_merge( array( $plain ), $codes ) );
+			$this->assertEqualsWithDelta( 24.2, $this->fee( $order ), 0.001, "$currency placed" );
+			self::$active = 'KWD' === $currency ? 'INR' : 'KWD';
+			$order->set_date_paid( time() );
+			$order->update_status( 'on-hold' );
+			foreach ( array_merge( $codes, array( $plain ) ) as $code ) {
+				$order = wc_get_order( $order->get_id() );
+				$order->remove_coupon( $code );
+			}
+			$this->assertEqualsWithDelta( 0.0, $this->fee( wc_get_order( $order->get_id() ) ), 0.001 );
+			foreach ( $codes as $code ) {
+				$order = wc_get_order( $order->get_id() );
+				$this->assertTrue( $order->apply_coupon( $code ) );
+			}
+			$order = wc_get_order( $order->get_id() );
+			$this->assertEqualsWithDelta( 24.2, $this->fee( $order ), 0.001, "$currency put back" );
+			$this->assert_credited( $order, round( 24.2 / $rate, 2 ), $currency );
+		}
+	}
+
+	/**
+	 * The wallet is busy during a refund, and staff are told to take the share back by hand. The
+	 * credit after a cancel and reopen does not take it a second time.
+	 */
+	public function test_refund_share_taken_back_by_hand_is_not_taken_again() {
+		update_option( '_wallet_settings_credit', array_merge( get_option( '_wallet_settings_credit' ), array( 'cashback_clawback_on_refund' => 'on' ) ) );
+		foreach ( self::$rates as $currency => $rate ) {
+			self::$active = $currency;
+			$order        = $this->checkout( 'woocommerce_store_api_checkout_order_processed', 100, array( $this->coupon( 'fixed_cart', 10 ) ) );
+			self::$active = 'KWD' === $currency ? 'INR' : 'KWD';
+			$id           = $order->get_id();
+			$order->update_status( 'completed' );
+			$lock  = 'woo_wallet_lock_user_' . $order->get_customer_id();
+			$other = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+			$this->assertSame( '1', (string) $other->get_var( $other->prepare( 'SELECT GET_LOCK(%s, 0)', $lock ) ) );
+			add_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+			$this->assertNotWPError( wc_create_refund( array( 'order_id' => $id, 'amount' => 60.5 ) ) );
+			remove_filter( 'woo_wallet_db_lock_timeout', '__return_zero' );
+			$other->get_var( $other->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+			$other->close();
+			$this->assertStringContainsString( 'reverse it manually', $this->notes( $id ) );
+			$this->assertEqualsWithDelta( 12.1 / $rate, $this->raw( $order ), 0.011, "$currency not taken" );
+			$this->assertNotFalse( woo_wallet()->wallet->debit( $order->get_customer_id(), round( 6.05 / $rate, 2 ), 'by hand', array( 'currency' => 'USD' ) ) );
+			wc_get_order( $id )->update_status( 'cancelled' );
+			$this->assertEqualsWithDelta( 0.0, $this->raw( $order ), 0.011, "$currency cancelled" );
+			wc_get_order( $id )->update_status( 'completed' );
+			$this->assertEqualsWithDelta( 6.05 / $rate, $this->raw( $order ), 0.016, "$currency reopened" );
+		}
+	}
 }
